@@ -1,0 +1,37 @@
+# Secrets (never commit these)
+.env
+.env.*
+*.key
+secrets.json
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+env/
+*.egg-info/
+.pytest_cache/
+
+# Node
+node_modules/
+npm-debug.log*
+dist/
+build/
+
+# Data, models, logs
+*.log
+logs/
+*.sqlite3
+*.db
+chroma_db/
+vector_store/
+*.pkl
+*.bin
+*.gguf
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
