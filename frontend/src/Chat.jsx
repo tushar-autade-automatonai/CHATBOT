@@ -1,0 +1,102 @@
+import React, { useEffect, useRef, useState } from 'react'
+import { api, fmt } from './api.js'
+import ChatMap from './ChatMap.jsx'
+
+const render = (t) =>
+  t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/```sql\n([\s\S]*?)```/g, '<pre>$1</pre>')
+    .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\n/g, '<br>')
+
+const CHIPS = [
+  'Show total feeder, DTC and pole counts for Pannalalnagar substation',
+  'Show all feeders under Pannalalnagar substation',
+  'How many HT and LT poles are connected to Vishwarup Hall DTC?',
+  'Identify orphan poles in Pannalalnagar substation',
+  'Show the complete diagram of Pannalalnagar substation',
+  'किती फीडर 33KV PANNALALNAGAR उपकेंद्र अंतर्गत आहेत?',
+]
+
+function DataTable({ t }) {
+  const [open, setOpen] = useState(false)
+  if (!t || !t.rows?.length) return null
+  const rows = open ? t.rows : t.rows.slice(0, 8)
+  return (
+    <div className="tbl">
+      <div className="tbl-scroll">
+        <table>
+          <thead><tr>{t.columns.map((c, i) => <th key={i}>{c}</th>)}</tr></thead>
+          <tbody>{rows.map((r, i) => <tr key={i}>{r.map((v, j) => <td key={j}>{typeof v === 'number' ? fmt(v) : v === null ? '–' : String(v)}</td>)}</tr>)}</tbody>
+        </table>
+      </div>
+      <div className="tbl-foot">
+        {t.rows.length > 8 && <a onClick={() => setOpen(!open)}>{open ? 'Show fewer' : `Show all ${t.rows.length} rows`}</a>}
+        {t.truncated && <span className="muted"> · result capped at the row limit</span>}
+      </div>
+    </div>
+  )
+}
+
+function Bubble({ m, onDiagram, onMap }) {
+  const [sql, setSql] = useState(false)
+  if (m.role === 'user') return <div className="msg user"><div className="bubble">{m.text}</div></div>
+  return (
+    <div className="msg bot">
+      <div className="bubble">
+        <div dangerouslySetInnerHTML={{ __html: render(m.text) }} />
+        <DataTable t={m.table} />
+        {m.diagram && <button className="btn" onClick={() => onDiagram(m.diagram)}>🕸️ Open interactive diagram</button>}
+        {m.map && <ChatMap req={m.map} />}
+        {m.map && <button className="btn" onClick={() => onMap(m.map)}>🗺️ Open full-size map</button>}
+        {m.sql?.length > 0 && (
+          <div className="sqlbox">
+            <a onClick={() => setSql(!sql)}>{sql ? '▾' : '▸'} SQL & tables used</a>
+            {sql && (<>
+              <div className="muted">Tables: {m.tables?.join(', ') || '–'}</div>
+              {m.sql.map((s, i) => <code key={i}>{s}</code>)}
+            </>)}
+          </div>
+        )}
+        {m.mode && <div className="mode">{m.mode === 'llm' ? 'AI' : m.mode.startsWith('rules') ? 'rule engine' : m.mode}</div>}
+      </div>
+    </div>
+  )
+}
+
+export default function Chat({ onDiagram, onMap }) {
+  const [msgs, setMsgs] = useState([{ role: 'bot', text: 'Ask me about substations, feeders, DTCs, poles and their connections — in English or मराठी.\nTry **"Show the complete diagram of Pannalalnagar substation"**.' }])
+  const [text, setText] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [sid, setSid] = useState(null)
+  const end = useRef()
+  useEffect(() => { end.current?.scrollIntoView({ behavior: 'smooth' }) }, [msgs, busy])
+
+  async function send(q) {
+    q = (q ?? text).trim()
+    if (!q || busy) return
+    setMsgs((m) => [...m, { role: 'user', text: q }])
+    setText(''); setBusy(true)
+    try {
+      const r = await api.chat(q, sid)
+      setSid(r.session_id)
+      setMsgs((m) => [...m, { role: 'bot', text: r.answer, table: r.table, diagram: r.diagram, map: r.map, sql: r.sql, tables: r.tables, mode: r.mode }])
+      if (r.diagram) onDiagram(r.diagram)
+    } catch (e) {
+      setMsgs((m) => [...m, { role: 'bot', text: `Sorry — ${e.message}` }])
+    } finally { setBusy(false) }
+  }
+
+  return (
+    <div className="panel chat">
+      <div className="chat-scroll">
+        {msgs.map((m, i) => <Bubble key={i} m={m} onDiagram={onDiagram} onMap={onMap} />)}
+        {busy && <div className="msg bot"><div className="bubble typing"><span /><span /><span /></div></div>}
+        <div ref={end} />
+      </div>
+      <div className="chips">{CHIPS.map((c) => <button key={c} className="chip" onClick={() => send(c)}>{c}</button>)}</div>
+      <div className="composer">
+        <input value={text} onChange={(e) => setText(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && send()} placeholder="Ask about the network… / नेटवर्कबद्दल विचारा…" />
+        <button onClick={() => send()} disabled={busy}>Send</button>
+      </div>
+    </div>
+  )
+}

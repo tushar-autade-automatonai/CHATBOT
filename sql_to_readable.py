@@ -192,6 +192,46 @@ def parse_insert(stmt):
     return {"table": table, "columns": cols, "rows": rows}
 
 
+COPY_RE = re.compile(r"^COPY\s+(\S+)\s*\(([^)]*)\)\s+FROM\s+stdin;?\s*$", re.I)
+_ESC = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "\\": "\\"}
+
+
+def _copy_field(s):
+    if s == "\\N":
+        return ""
+    if "\\" not in s:
+        return s
+    out, i = [], 0
+    while i < len(s):
+        if s[i] == "\\" and i + 1 < len(s):
+            out.append(_ESC.get(s[i + 1], s[i + 1]))
+            i += 2
+        else:
+            out.append(s[i])
+            i += 1
+    return "".join(out)
+
+
+def extract_copy_blocks(raw):
+    """Remove PostgreSQL COPY data blocks from the dump; return (rest, data)."""
+    data, kept, cur = {}, [], None
+    for line in raw.split("\n"):
+        if cur is not None:
+            if line == "\\.":
+                cur = None
+            else:
+                cur["rows"].append([_copy_field(v) for v in line.split("\t")])
+            continue
+        m = COPY_RE.match(line)
+        if m:
+            table = unquote(m.group(1))
+            cols = [unquote(c) for c in m.group(2).split(",")]
+            cur = data.setdefault(table, {"columns": cols, "rows": []})
+            continue
+        kept.append(line)
+    return "\n".join(kept), data
+
+
 # ------------------------------------------------------------------- output
 
 
@@ -224,9 +264,15 @@ def main():
     args = ap.parse_args()
 
     with open(args.sqlfile, "r", encoding=args.encoding, errors="replace") as f:
-        text = strip_noise(f.read())
+        raw = f.read()
+
+    # PostgreSQL pg_dump: pull out COPY ... FROM stdin data blocks first
+    raw, copy_data = extract_copy_blocks(raw)
+    text = strip_noise(raw)
 
     tables, data = {}, {}
+    for name, d in copy_data.items():
+        data[name] = d
     for stmt in split_statements(text):
         head = stmt.lstrip()[:12].upper()
         if head.startswith("CREATE"):

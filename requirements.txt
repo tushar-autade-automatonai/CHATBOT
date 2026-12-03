@@ -6,3 +6,13 @@ python-dotenv==1.0.0
 requests==2.31.0
 gunicorn==21.2.0
 Werkzeug==3.0.1
+
+# --- Network Data Assistant (backend/) ---
+fastapi>=0.110
+uvicorn[standard]>=0.29
+sqlglot>=25
+anthropic>=0.40
+cachetools>=5
+pytest>=8
+openpyxl>=3.1
+reportlab>=4

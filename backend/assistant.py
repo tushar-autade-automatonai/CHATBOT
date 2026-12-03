@@ -1,0 +1,668 @@
+"""
+Conversation orchestrator.
+
+  1. LLM agent (if ANTHROPIC_API_KEY is configured): Claude calls typed tools (entity lookup, network summaries,
+     validated read-only SQL, diagram) and writes the answer. Every number must come from a tool result.
+  2. Rule engine (always available, also the fallback): deterministic intent routing over the same network
+     functions, plus the schema-aware nl2sql engine for generic counting/grouping questions.
+
+Both paths share the same tools, so answers are always computed from live database rows.
+"""
+import json
+import logging
+import re
+import uuid
+from cachetools import TTLCache
+
+from . import config, db, geo, llm, network as net, schema_ctx, sqlguard
+
+log = logging.getLogger("msedcl.assistant")
+
+SESSIONS: TTLCache = TTLCache(maxsize=2000, ttl=3600)
+
+# ------------------------------------------------------------------ language support
+MR_LEXICON = {
+    "किती": "how many", "उपकेंद्रे": "substations", "उपकेंद्र": "substation", "उपकेन्द्र": "substation", "सबस्टेशन": "substation",
+    "फीडर": "feeder", "वाहिनी": "feeder", "डीटीसी": "dtc", "रोहित्र": "dtc", "ट्रान्सफॉर्मर": "transformer", "ट्रान्सफार्मर": "transformer",
+    "खांबे": "poles", "खांब": "pole", "खांबांची": "poles", "पोल": "pole", "आकृती": "diagram", "आराखडा": "diagram", "डायग्राम": "diagram",
+    "नकाशा": "map", "मॅप": "map", "नकाशावर": "map", "दाखवा": "show", "दाखव": "show", "सांगा": "show", "यादी": "list", "जोडलेले": "connected", "जोडलेली": "connected",
+    "तुटलेले": "disconnected", "तुटलेली": "disconnected", "अनाथ": "orphan", "बेवारस": "orphan", "विभाग": "division", "मंडळ": "circle",
+    "संपूर्ण": "complete", "श्रेणी": "hierarchy", "एकूण": "total", "सर्व": "all", "एचटी": "ht", "एलटी": "lt", "हायटेंशन": "ht",
+    "लोटेंशन": "lt", "नेटवर्क": "network", "सारांश": "summary", "माहिती": "summary",
+}
+_DEV = re.compile(r"[ऀ-ॿ]")
+
+
+def detect_language(text: str) -> str:
+    return "mr" if len(_DEV.findall(text)) >= 2 else "en"
+
+
+def to_english_keywords(text: str) -> str:
+    """Append English keywords for known Marathi terms so the rule engine can route Marathi questions."""
+    out = text
+    for k in sorted(MR_LEXICON, key=len, reverse=True):
+        out = out.replace(k, f" {MR_LEXICON[k]} ")
+    return out
+
+
+T = {  # rule-engine answer templates
+    "overview": {"en": "**{name}** — {feeders} feeders, {dtcs} DTCs, {poles} poles ({ht} HT, {lt} LT, {both} HT+LT, {unk} unspecified).",
+                 "mr": "**{name}** — {feeders} फीडर, {dtcs} डीटीसी, {poles} खांब ({ht} एचटी, {lt} एलटी, {both} एचटी+एलटी, {unk} अनिर्दिष्ट)."},
+    "connected": {"en": "{c} poles are connected to the network and {o} are orphans (no live connection).",
+                  "mr": "{c} खांब नेटवर्कशी जोडलेले आहेत आणि {o} खांब जोडणीविना (अनाथ) आहेत."},
+    "feeders": {"en": "**{name}** has **{n}** feeders:", "mr": "**{name}** अंतर्गत **{n}** फीडर आहेत:"},
+    "dtcs": {"en": "**{n}** DTCs under {scope}:", "mr": "{scope} अंतर्गत **{n}** डीटीसी आहेत:"},
+    "dtc_poles": {"en": "DTC **{name}** (code {code}) has **{n}** poles — {ht} HT, {lt} LT, {both} HT+LT, {unk} unspecified.",
+                  "mr": "डीटीसी **{name}** (कोड {code}) वर **{n}** खांब आहेत — {ht} एचटी, {lt} एलटी, {both} एचटी+एलटी, {unk} अनिर्दिष्ट."},
+    "not_found": {"en": "I couldn't find a {kind} matching \"{q}\" in the database.", "mr": "डेटाबेसमध्ये \"{q}\" शी जुळणारे {kind} सापडले नाही."},
+    "ambiguous": {"en": "Several {kind}s match — which one do you mean?", "mr": "अनेक {kind} जुळतात — कोणते अभिप्रेत आहे?"},
+    "diagram": {"en": "Here is the interactive network diagram for **{name}**. Expand a DTC to load its poles; red items are orphan / disconnected / missing.",
+                "mr": "**{name}** चा परस्परसंवादी नेटवर्क आराखडा खाली आहे. खांब पाहण्यासाठी डीटीसी उघडा; लाल घटक अनाथ / तुटलेले / गहाळ आहेत."},
+    "map": {"en": "Map for **{name}**: {located} of {total} poles have coordinates and are plotted; {dtcs} DTCs ({dtc_xy} located). {lines} connection lines are drawn from recorded connections only; {orphan} plotted poles have no connection record, so their connection is unknown (not drawn).",
+            "mr": "**{name}** चा नकाशा: {total} पैकी {located} खांबांचे निर्देशांक उपलब्ध असून ते दाखवले आहेत; {dtcs} डीटीसी ({dtc_xy} स्थान उपलब्ध). {lines} जोडणी रेषा फक्त नोंदवलेल्या जोडण्यांवरून काढल्या आहेत; {orphan} खांबांची जोडणी नोंद नाही म्हणून ती अज्ञात आहे (रेषा नाही)."},
+    "issues": {"en": "Connection check for **{name}**:", "mr": "**{name}** साठी जोडणी तपासणी:"},
+    "need_entity": {"en": "I couldn't match a substation, feeder or DTC from your message. Please give a name or code that exists in the database (e.g. \"33KV PANNALALNAGAR\").",
+                    "mr": "कोणते उपकेंद्र, फीडर किंवा डीटीसी? कृपया नाव किंवा कोड द्या (उदा. \"33KV PANNALALNAGAR\")."},
+}
+
+
+def t(key, lang, **kw):
+    return T[key][lang if lang in T[key] else "en"].format(**kw)
+
+
+def n_(x):
+    return f"{int(x):,}"
+
+
+# ---------------------------------------------------------------------------- session
+def get_session(sid: str | None):
+    sid = sid or uuid.uuid4().hex
+    if sid not in SESSIONS:
+        SESSIONS[sid] = {"ctx": {}, "history": [], "last_sql": []}
+    return sid, SESSIONS[sid]
+
+
+# -------------------------------------------------------------------- shared tool impls
+def run_user_sql(sql: str, max_rows: int | None = None):
+    """The ONLY path for free-form SQL: validate -> wrap with LIMIT -> read-only txn with timeout."""
+    known = set(schema_ctx.all_tables())
+    try:
+        clean, tables = sqlguard.validate(sql, known)
+    except sqlguard.SQLRejected as e:
+        return {"error": f"Query rejected: {e}"}
+    try:
+        cols, rows, trunc = db.query(sqlguard.with_limit(clean, config.MAX_ROWS + 1), limit=config.MAX_ROWS, internal=False, trace_as=clean)
+    except Exception as e:
+        msg = str(getattr(e, "orig", e)).split("\n")[0]
+        return {"error": f"Database error: {msg}", "sql": clean}
+    return {"columns": cols, "rows": rows, "truncated": trunc, "row_count": len(rows), "sql": clean, "tables": tables}
+
+
+def entity_pick(kind: str, text: str):
+    m = net.resolve(kind, text)
+    return m
+
+
+def tool_find_entity(args):
+    kind, name = args.get("kind", "substation"), args.get("name", "")
+    if kind not in ("substation", "feeder", "dtc"):
+        return {"error": "kind must be substation, feeder or dtc"}
+    return {"matches": net.resolve(kind, name, limit=6)}
+
+
+def tool_substation(args):
+    sid = int(args["substation_id"])
+    s = net.substation_summary(sid)
+    return s or {"error": "substation not found"}
+
+
+def tool_tree(args):
+    tree = net.substation_tree(int(args["substation_id"]))
+    if not tree:
+        return {"error": "substation not found"}
+    return {"substation": tree["substation"], "summary": tree["summary"],
+            "feeders": [{"id": f["id"], "name": f["name"], "code": f["code"], "dtc_count": f["dtc_count"], "poles": f["poles"],
+                         "poles_directly_on_feeder": f["poles_direct"]["total"]} for f in tree["feeders"]],
+            "note": "Use list_dtcs for DTCs under a feeder; DTC names are not unique, use ids."}
+
+
+def tool_dtcs(args):
+    tree = net.substation_tree(int(args["substation_id"]))
+    if not tree:
+        return {"error": "substation not found"}
+    fid = args.get("feeder_id")
+    out = []
+    for f in tree["feeders"]:
+        if fid and f["id"] != int(fid):
+            continue
+        for d in f["dtcs"]:
+            out.append({"id": d["id"], "name": d["name"], "code": d["code"], "feeder": f["name"], "poles": d["poles"],
+                        "orphan_poles": d["orphan_poles"], "has_transformer_asset": bool(d["asset_id"])})
+    return {"count": len(out), "dtcs": out[:int(args.get("limit", 60))]}
+
+
+def tool_dtc_poles(args):
+    d = net.dtc_detail(int(args["dtc_id"]), page=int(args.get("page", 1)), page_size=int(args.get("page_size", 50)), kind=args.get("kind"))
+    if not d:
+        return {"error": "DTC not found"}
+    return {"dtc": d["dtc"], "counts": d["counts"], "page": d["page"], "returned": len(d["poles"]), "total": d["total"],
+            "poles": [{k: p[k] for k in ("nin", "pole_no", "kind", "pole_type", "pole_condition", "status", "active_connections")} for p in d["poles"]],
+            "has_transformer_asset": bool(d["asset_id"])}
+
+
+def tool_issues(args):
+    r = net.substation_issues(int(args["substation_id"]), limit=int(args.get("limit", 15)))
+    return r or {"error": "substation not found"}
+
+
+def tool_trace(args):
+    r = net.dtc_trace(int(args["dtc_id"]))
+    if "error" in r:
+        return r
+    return {"nodes": len(r["nodes"]), "edges": len(r["edges"]), "max_depth": r["max_depth"], "leaf_poles": r["leaf_count"], "truncated": r["truncated"]}
+
+
+# --------------------------------------------------------------------------- LLM agent
+TOOLS = [
+    {"name": "find_entity", "description": "Look up a substation, feeder or DTC by (approximate) name or code. ALWAYS call this before using an id. DTC names repeat across feeders - show all matches if several.",
+     "input_schema": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["substation", "feeder", "dtc"]}, "name": {"type": "string"}}, "required": ["kind", "name"]}},
+    {"name": "substation_overview", "description": "Counts for one substation: feeders, DTCs, HT/LT poles, connected vs orphan poles.",
+     "input_schema": {"type": "object", "properties": {"substation_id": {"type": "integer"}}, "required": ["substation_id"]}},
+    {"name": "substation_hierarchy", "description": "Complete hierarchy of a substation: feeders with DTC counts and pole counts, plus org path (region/zone/circle/division/sub-division/BU).",
+     "input_schema": {"type": "object", "properties": {"substation_id": {"type": "integer"}}, "required": ["substation_id"]}},
+    {"name": "list_dtcs", "description": "DTCs under a substation (optionally one feeder) with HT/LT pole counts.",
+     "input_schema": {"type": "object", "properties": {"substation_id": {"type": "integer"}, "feeder_id": {"type": "integer"}, "limit": {"type": "integer"}}, "required": ["substation_id"]}},
+    {"name": "dtc_poles", "description": "Poles assigned to a DTC (HT/LT counts + paginated list with NIN, pole number, connection status).",
+     "input_schema": {"type": "object", "properties": {"dtc_id": {"type": "integer"}, "kind": {"type": "string", "enum": ["HT", "LT", "HT+LT"]}, "page": {"type": "integer"}, "page_size": {"type": "integer"}}, "required": ["dtc_id"]}},
+    {"name": "network_issues", "description": "Orphan poles, poles not linked to a feeder/DTC, DTCs without poles / transformer asset, feeders without DTCs, deleted connections - for one substation.",
+     "input_schema": {"type": "object", "properties": {"substation_id": {"type": "integer"}, "limit": {"type": "integer"}}, "required": ["substation_id"]}},
+    {"name": "trace_dtc_network", "description": "Walk the physical connections outward from a DTC's transformer to the last connected poles (bounded). Returns node/edge counts and depth.",
+     "input_schema": {"type": "object", "properties": {"dtc_id": {"type": "integer"}}, "required": ["dtc_id"]}},
+    {"name": "show_diagram", "description": "Display the interactive network diagram (substation -> feeders -> DTCs -> HT/LT poles) to the user. Call this whenever the user asks for a diagram, graph, map of connections or complete network.",
+     "input_schema": {"type": "object", "properties": {"substation_id": {"type": "integer"}, "focus_dtc_id": {"type": "integer"}}, "required": ["substation_id"]}},
+    {"name": "show_map", "description": "Display the interactive geographic map (real latitude/longitude from the database, lines only from recorded connections) for a substation, feeder or DTC. Call this when the user asks for a map, locations, or to see assets on the map. Pass the most specific id known.",
+     "input_schema": {"type": "object", "properties": {"substation_id": {"type": "integer"}, "feeder_id": {"type": "integer"}, "dtc_id": {"type": "integer"}}}},
+    {"name": "run_sql", "description": "Run ONE read-only PostgreSQL SELECT for questions the other tools can't answer (counts, joins, group-bys). Only SELECT/WITH; sensitive tables are blocked; rows are capped. Inspect columns with describe_table when unsure - never guess column names.",
+     "input_schema": {"type": "object", "properties": {"sql": {"type": "string"}, "purpose": {"type": "string"}}, "required": ["sql"]}},
+    {"name": "describe_table", "description": "List the actual columns and types of a table.",
+     "input_schema": {"type": "object", "properties": {"table": {"type": "string"}}, "required": ["table"]}},
+]
+
+SYSTEM_RULES = """You are the MSEDCL Electrical Network Data Assistant. You answer questions about the MSEDCL distribution network using ONLY data returned by your tools from the live PostgreSQL database.
+
+Rules:
+- Never state a count, name, code or connection you did not get from a tool result in this conversation. If a tool returns nothing or an error, say so plainly and explain why (e.g. the data is not recorded, or the name was not found). Never invent or estimate.
+- Resolve names with find_entity before using ids. If several matches are close, ask the user which one. DTC names repeat; identify them by id and mention the feeder.
+- Prefer the dedicated network tools; use run_sql for anything else. Use the schema below; do not guess column names (use describe_table). Always exclude soft-deleted rows as described.
+- For "diagram / graph / complete network" requests call show_diagram, then summarise the counts.
+- For "map / location / on the map" requests call show_map with the most specific id (dtc_id, else feeder_id, else substation_id) and summarise its stats. Never describe a connection that is not in the data; poles without a connection record are "unknown", not "disconnected by distance".
+- Mention caveats from the data (e.g. poles with unspecified HT/LT, poles at soft-deleted sites are excluded, orphan = no live connection).
+- Reply in the user's language (English or Marathi). Keep asset names, codes and NINs exactly as in the data. Be concise; use short bullet lists. Do not paste raw JSON.
+- Conversation context: the user may ask follow-ups ("and its feeders?"); use the entities listed under CONTEXT.
+"""
+
+
+def build_system():
+    return SYSTEM_RULES + "\n\nDATABASE SCHEMA\n" + schema_ctx.build()
+
+
+def llm_answer(message: str, session: dict, out: dict):
+    """Run the tool-using agent. Raises on infrastructure problems so the caller can fall back to rules."""
+    ctx = session["ctx"]
+    hint = ""
+    if ctx:
+        hint = "\n\nCONTEXT (entities from earlier in this conversation): " + json.dumps(
+            {k: v for k, v in ctx.items() if k in ("substation", "feeder", "dtc")}, ensure_ascii=False)
+    called = {"n": 0}
+
+    def exec_tool(name, args):
+        called["n"] += 1
+        if name == "find_entity":
+            r = tool_find_entity(args)
+            if r.get("matches"):
+                m = r["matches"][0]
+                session["ctx"][args.get("kind", "substation")] = {"id": m["id"], "name": m["name"]}
+            return r
+        if name == "substation_overview":
+            return tool_substation(args)
+        if name == "substation_hierarchy":
+            return tool_tree(args)
+        if name == "list_dtcs":
+            return tool_dtcs(args)
+        if name == "dtc_poles":
+            return tool_dtc_poles(args)
+        if name == "network_issues":
+            return tool_issues(args)
+        if name == "trace_dtc_network":
+            return tool_trace(args)
+        if name == "show_diagram":
+            info = net.substation_info(int(args["substation_id"]))
+            if not info:
+                return {"error": "substation not found"}
+            out["diagram"] = {"substation_id": info["id"], "name": info["name"], "focus_dtc_id": args.get("focus_dtc_id")}
+            session["ctx"]["substation"] = {"id": info["id"], "name": info["name"]}
+            return {"shown": True, "name": info["name"]}
+        if name == "show_map":
+            res = _map_payload(args.get("substation_id"), args.get("feeder_id"), args.get("dtc_id"), session)
+            if not res:
+                return {"error": "map scope not found"}
+            out["map"] = res[0]
+            return {"shown": True, **res[1]}
+        if name == "run_sql":
+            r = run_user_sql(args.get("sql", ""))
+            if "rows" in r:
+                out["table"] = {"columns": r["columns"], "rows": r["rows"], "truncated": r["truncated"]}
+                return {"columns": r["columns"], "rows": r["rows"][:60], "row_count": r["row_count"], "truncated": r["truncated"] or r["row_count"] > 60,
+                        "tables_used": r["tables"]}
+            return r
+        if name == "describe_table":
+            return {"columns": schema_ctx.describe_table(args.get("table", ""))}
+        return {"error": f"unknown tool {name}"}
+
+    msgs = session["history"][-8:] + [{"role": "user", "content": message + hint}]
+    text = llm.run_agent(build_system(), TOOLS, msgs, exec_tool)
+    if called["n"] == 0 and re.search(r"\d", text):
+        raise RuntimeError("LLM answered with numbers without querying the database")   # anti-fabrication guard
+    return text
+
+
+# --------------------------------------------------------------------------- rule engine
+def _kinds_in(text: str):
+    return {
+        "dtc": bool(re.search(r"\b(dtc|dtcs|transformer|transformers)\b", text)),
+        "feeder": bool(re.search(r"\bfeeders?\b", text)),
+        "substation": bool(re.search(r"\b(sub[- ]?stations?|s/s|ss)\b", text)),
+        "pole": bool(re.search(r"\bpoles?\b", text)),
+    }
+
+
+def find_scope(text: str, ctx: dict):
+    """Most specific named entity in the message: dtc > feeder > substation. Falls back to conversation context."""
+    found = {}
+    order = ["dtc", "feeder", "substation"]
+    # "<requested> in/of/under <scope>": the requested kind cannot be the scope, e.g. "feeders in X" -> X is a substation,
+    # "dtcs in X" -> X is a feeder or substation
+    req = re.search(r"\b(feeders?|dtcs?|poles?)\s+(?:in|of|under|for|from|on|at)\b", text)
+    allowed = {"feeder": ["substation"], "dtc": ["feeder", "substation"], "pole": ["dtc", "feeder", "substation"]}[
+        "feeder" if req and req.group(1).startswith("feeder") else "dtc" if req and req.group(1).startswith("dtc") else "pole"] if req else None
+    tail = re.search(r"\b(dtcs?|transformer|feeders?|sub[- ]?stations?|s/s)\W*$", text)   # "dtc in <name> feeder": the closing noun says what <name> is
+    tail_kind = None if not tail else ("dtc" if tail.group(1).startswith(("dtc", "trans")) else "feeder" if tail.group(1).startswith("feeder") else "substation")
+    if tail_kind:
+        order.remove(tail_kind); order.insert(0, tail_kind)
+    elif not req:
+        for word, k in ((r"\b(?:dtc|transformer)\b", "dtc"), (r"\bfeeder\b", "feeder"), (r"\bsub[- ]?station\b|\bs/s\b", "substation")):
+            if re.search(word, text):
+                order.remove(k); order.insert(0, k)
+                break
+    hinted = bool(tail_kind or req or any(re.search(w, text) for w in (r"\b(?:dtc|transformer|feeder)\b", r"\bsub[- ]?station\b|\bs/s\b")))
+    # final ranking: kinds that can be the scope first, then the kind the sentence hints at, then the best name-match score
+    best = {k: (net.resolve(k, text) or [{"score": 0}])[0]["score"] for k in order}
+    hint_kind = order[0] if hinted and (not allowed or len(allowed) == 3) else None      # "poles in X feeder": the closing noun decides
+    order = sorted(order, key=lambda k: (0 if (not allowed or k in allowed) else 1, 0 if k == hint_kind else 1, -best[k]))
+    for kind in order:
+        m = net.resolve(kind, text)
+        if m and m[0]["score"] >= (0.55 if kind == hint_kind else 0.6):
+            found[kind] = m
+    for kind in order:
+        if kind in found:
+            ms = found[kind]
+            amb = len(ms) > 1 and ms[1]["score"] >= ms[0]["score"] - 0.05 and kind != "dtc"
+            if amb and kind == "substation":
+                tied = [x for x in ms if x["score"] >= ms[0]["score"] - 0.05]
+                live = [x for x in tied if net.substation_has_network(x["id"])]
+                if len(live) == 1:          # same-named substations, only one has feeders/DTCs -> that is the one meant (and say so)
+                    pick = {**live[0], "also": [x["name"] for x in tied if x["id"] != live[0]["id"]]}
+                    return kind, [pick], False
+            if kind == "dtc":      # dtc names repeat by design -> keep all equally good matches as candidates
+                best = [x for x in ms if x["score"] >= ms[0]["score"] - 0.01]
+                return kind, best, len(best) > 1
+            return kind, ms[:1] if not amb else ms[:5], amb
+    for kind in ("dtc", "feeder", "substation"):          # follow-up: reuse context
+        if ctx.get(kind):
+            return kind, [{"id": ctx[kind]["id"], "name": ctx[kind]["name"], "code": None, "from_ctx": True}], False
+    return None, [], False
+
+
+def _sub_of(kind: str, ent: dict):
+    if kind == "substation":
+        return ent["id"]
+    if kind == "feeder":
+        return db.scalar("SELECT sub_station_id FROM feeders WHERE id = :i", {"i": ent["id"]})
+    return db.scalar("SELECT sub_station_id FROM distribution_transformer_master WHERE id = :i", {"i": ent["id"]})
+
+
+def _tbl(cols, rows, trunc=False):
+    return {"columns": cols, "rows": rows, "truncated": trunc}
+
+
+def _map_payload(sub_id, feeder_id, dtc_id, session):
+    """(request for the UI, stats) for a map scope; all numbers come from geo.map_data."""
+    d = geo.map_data(sub_id, feeder_id, dtc_id)
+    if not d:
+        return None
+    st = d["stats"]
+    if d["scope"] == "dtc":
+        name = next((x["name"] for x in d["dtcs"]), "DTC")
+    elif d["scope"] == "feeder":
+        name = d["feeders"][0]["name"] if d["feeders"] else "feeder"
+    else:
+        name = d["substation"]["name"]
+    session["ctx"]["substation"] = {"id": d["substation"]["id"], "name": d["substation"]["name"]}
+    req = {"substation_id": d["substation"]["id"], "feeder_id": feeder_id, "dtc_id": dtc_id, "name": name, "scope": d["scope"]}
+    info = {"name": name, "total": st["poles_total"], "located": st["poles_on_map"], "dtcs": st["dtcs"],
+            "dtc_xy": st["dtcs"] - st["dtcs_without_coordinates"], "lines": st["connections_drawn"], "orphan": st["orphan_poles"]}
+    return req, info
+
+
+def _unmatched(what, word, ctx, lang):
+    """The user named a feeder/DTC that does not exist: say so and offer the closest real ones - never fall back to a wider scope."""
+    sub = (ctx.get("substation") or {}).get("id")
+    if what == "substation":
+        rows = db.records("""SELECT name FROM sub_stations ss WHERE is_delete = 0 AND (EXISTS (SELECT 1 FROM feeders f WHERE f.sub_station_id = ss.id AND f.is_delete = 0)
+                              OR EXISTS (SELECT 1 FROM distribution_transformer_master m WHERE m.sub_station_id = ss.id AND m.is_delete = 0)) ORDER BY name LIMIT 12""")
+    elif what == "feeder":
+        rows = db.records("SELECT name FROM feeders WHERE is_delete = 0 AND (:s IS NULL OR sub_station_id = :s) ORDER BY name LIMIT 12", {"s": sub})
+    else:
+        rows = db.records("SELECT dtc_name AS name FROM distribution_transformer_master WHERE is_delete = 0 AND dtc_name ILIKE :q ORDER BY dtc_name LIMIT 8", {"q": f"%{word[:4]}%"})
+    msg = f"I couldn't find a {what} matching \"{word}\" in the database, so I haven't answered for a wider scope."
+    if rows:
+        msg += (" Available " + what + "s" + (f" in {ctx['substation']['name']}" if sub and what == "feeder" else " with network data" if what == "substation" else "") + ":\n" + "\n".join(f"• {r['name']}" for r in rows))
+    return msg
+
+
+def rule_answer(message: str, lang: str, session: dict, out: dict):
+    text = _rule_answer(message, lang, session, out)
+    note = out.pop("note", None)
+    return text + note if text and note else text
+
+
+def _rule_answer(message: str, lang: str, session: dict, out: dict):
+    ctx = session["ctx"]
+    text = to_english_keywords(message).lower()
+    kinds = _kinds_in(text)
+    kind, ents, ambiguous = find_scope(text, ctx)
+
+    # org-scoped generic question ("substations in Jalna division") -> schema-aware counting engine
+    if re.search(r"\b(division|circle|region|zone|sub[- ]?division)\b", text) and re.search(r"\b(in|under|of|by|per|each)\b", text):
+        r = _nl2sql(message)
+        if r:
+            out["generic_sql"] = r["sql"]
+            return r["text"]
+
+    if ambiguous and ents:
+        out["table"] = _tbl(["id", "name", "code"], [[e["id"], e["name"], e.get("code")] for e in ents])
+        extra = (lambda e: f", feeder {_feeder_of(e['id'])}") if kind == "dtc" else (lambda e: "")
+        return t("ambiguous", lang, kind=kind) + "\n" + "\n".join(f"• **{e['name']}** (code {e.get('code')}{extra(e)}, id {e['id']})" for e in ents)
+
+    named = re.search(r"\b(?!(?:all|the|each|every|this|that|its|their|of|in|under|which|any|show|give|list|me|total|count|how|many|and|for|on|by|per|no|with|same|selected|particular|a|an|my|our|current|whole|entire|same|other|next|previous)\b)[a-z0-9][a-z0-9\-]{2,}\s+(feeder|dtc|sub[- ]?stations?)\b", text)
+    if ents and ents[0].get("from_ctx") and named:
+        nk = "substation" if named.group(1).startswith("sub") else named.group(1)
+        return _unmatched(nk, named.group(0).rsplit(None, 1)[0], ctx, lang)       # a name was typed but matched nothing
+
+    wants_map = re.search(r"\b(map|maps|location|locations|coordinates|latitude|longitude|gis)\b", text)
+    wants_diagram = re.search(r"\b(diagram|graph|visuali[sz]e|topology|draw|picture|chart of)\b", text) and not wants_map
+    wants_issues = re.search(r"\b(orphan|orphans|disconnect\w*|unconnected|missing|broken|dangling|isolated|not connected|gaps?)\b", text)
+    wants_hier = re.search(r"\b(hierarchy|complete|end[- ]to[- ]end|last (connected )?pole|full network|entire|everything)\b", text)
+
+    # ---- no named entity: dashboard-style totals or generic engine
+    if not ents:
+        if wants_map or wants_diagram or wants_issues or wants_hier:
+            return t("need_entity", lang)
+        if re.search(r"\b(how many|total|count|number of|show|list)\b", text) and (kinds["substation"] or kinds["feeder"] or kinds["dtc"] or kinds["pole"]):
+            r = _nl2sql(message)
+            if r:
+                out["generic_sql"] = r["sql"]
+                return r["text"]
+        return None
+
+    ent = ents[0]
+    if not ent.get("from_ctx"):
+        own = set(net._norm(ent["name"]))
+        kinds = _kinds_in(" ".join(w for w in re.findall(r"\S+", text) if re.sub(r"\W", "", w) not in own))
+    if ent.get("also"):
+        out["note"] = ("\n\n_Note: other substations with a similar name (" + "; ".join(ent["also"]) +
+                       ") exist in the database but have no feeders, DTCs or poles, so I used **" + ent["name"] + "**._")
+    if kind == "dtc" and len(ents) > 1 and not (kinds["pole"] or wants_diagram or wants_issues or wants_hier):
+        out["table"] = _tbl(["id", "name", "code", "feeder"], [[e["id"], e["name"], e.get("code"), _feeder_of(e["id"])] for e in ents])
+        return t("ambiguous", lang, kind="DTC") + "\n" + "\n".join(f"• **{e['name']}** — code {e.get('code')}, feeder {_feeder_of(e['id'])} (id {e['id']})" for e in ents)
+
+    ctx[kind] = {"id": ent["id"], "name": ent["name"]}
+    sid = _sub_of(kind, ent)
+    if sid:
+        info = net.substation_info(sid)
+        if info:
+            ctx["substation"] = {"id": info["id"], "name": info["name"]}
+
+    ht = bool(re.search(r"\bht\b|high[- ]tension|11\s?kv", text))
+    lt = bool(re.search(r"\blt\b|low[- ]tension", text))
+    kfilter = "HT" if ht and not lt else ("LT" if lt and not ht else None)
+
+    if wants_map:
+        if not sid:
+            return t("need_entity", lang)
+        res = _map_payload(sid, ent["id"] if kind == "feeder" else None, ent["id"] if kind == "dtc" else None, session)
+        if not res:
+            return t("need_entity", lang)
+        out["map"] = res[0]
+        return t("map", lang, **res[1])
+
+    if wants_diagram:
+        if not sid:
+            return t("need_entity", lang)
+        name = net.substation_info(sid)["name"]
+        out["diagram"] = {"substation_id": sid, "name": name, "focus_dtc_id": ent["id"] if kind == "dtc" else None,
+                          "focus_feeder_id": ent["id"] if kind == "feeder" else None}
+        return t("diagram", lang, name=name) + "\n" + _overview_text(sid, lang)
+
+    if wants_issues:
+        if kind == "dtc":
+            d = net.dtc_detail(ent["id"], page_size=500)
+            from collections import Counter
+            c = Counter(p["status"] for p in d["poles"])
+            rows = [[p["nin"], p["pole_no"], p["kind"], p["status"]] for p in d["poles"] if p["status"] != "connected"]
+            out["table"] = _tbl(["NIN", "pole no", "kind", "status"], rows[:200])
+            return (f"DTC **{d['dtc']['name']}** (feeder {d['dtc']['feeder']}): {d['total']} poles — " +
+                    ", ".join(f"{v} {k}" for k, v in c.items()) +
+                    ("" if d["asset_id"] else ". This DTC has no matching transformer asset, so physical connectivity to it cannot be verified.") +
+                    ("\n(Showing only poles that are not connected.)" if rows else ""))
+        if not sid:
+            return t("need_entity", lang)
+        r = net.substation_issues(sid)
+        lines = [t("issues", lang, name=r["substation"])]
+        labels = {"orphan_poles": "Orphan poles (no live connection)", "poles_not_linked_to_feeder_or_dtc": "Poles linked to neither feeder nor DTC",
+                  "dtcs_without_poles": "DTCs with no poles assigned", "dtcs_without_transformer_asset": "DTCs without a transformer asset",
+                  "dtcs_without_feeder": "DTCs without a feeder", "feeders_without_dtc": "Feeders with no DTC",
+                  "deleted_connections_touching_substation": "Deleted (soft) connections touching this substation"}
+        rows = []
+        for k, lab in labels.items():
+            lines.append(f"• **{lab}:** {n_(r[k]['count'])}")
+            for ex in r[k].get("examples", [])[:25]:
+                rows.append([lab, ex.get("nin") or ex.get("name"), ex.get("pole_no") or ex.get("code")])
+        out["table"] = _tbl(["issue", "NIN / name", "pole no / code"], rows)
+        return "\n".join(lines)
+
+    if wants_hier and sid:
+        tree = net.substation_tree(sid)
+        out["diagram"] = {"substation_id": sid, "name": tree["substation"]["name"]}
+        i = tree["substation"]
+        path = " → ".join(x for x in [i["region"], i["zone"], i["circle"], i["division"], i["sub_division"], i["bu"] and f"BU {i['bu']}"] if x)
+        lines = [f"**Hierarchy of {i['name']}**", f"Org path: {path or 'not recorded'} → **{i['name']}**", ""]
+        for f in tree["feeders"]:
+            lines.append(f"• Feeder **{f['name']}** — {f['dtc_count']} DTCs, {f['poles']['total']} poles ({f['poles']['HT']} HT, {f['poles']['LT']} LT)")
+        lines.append("\n" + _overview_text(sid, lang))
+        out["table"] = _tbl(["feeder", "code", "DTCs", "HT poles", "LT poles", "total poles"],
+                            [[f["name"], f["code"], f["dtc_count"], f["poles"]["HT"], f["poles"]["LT"], f["poles"]["total"]] for f in tree["feeders"]])
+        return "\n".join(lines)
+
+    if kind == "dtc":
+        d = net.dtc_detail(ent["id"], page_size=100, kind=kfilter)
+        c = d["counts"]
+        out["table"] = _tbl(["NIN", "pole no", "kind", "type", "condition", "status"],
+                            [[p["nin"], p["pole_no"], p["kind"], p["pole_type"], p["pole_condition"], p["status"]] for p in d["poles"]], d["total"] > len(d["poles"]))
+        base = t("dtc_poles", lang, name=d["dtc"]["name"], code=d["dtc"]["code"], n=n_(c["total"]), ht=n_(c["HT"]), lt=n_(c["LT"]), both=n_(c["HT+LT"]), unk=n_(c["UNSPECIFIED"]))
+        return base + f"\nFeeder: **{d['dtc']['feeder']}**, substation: **{d['dtc']['substation']}**." + \
+            _conn_note(d, lang) + (f"\nShowing {len(d['poles'])} of {d['total']}{(' ' + kfilter) if kfilter else ''} poles." if kinds["pole"] else "")
+
+    if not sid:
+        return t("need_entity", lang)
+    tree = net.substation_tree(sid)
+
+    if kind == "feeder":
+        f = next((x for x in tree["feeders"] if x["id"] == ent["id"]), None)
+        if not f:
+            return t("not_found", lang, kind="feeder", q=ent["name"])
+        p, pd = f["poles"], f["poles_direct"]
+        if kinds["pole"] and not kinds["dtc"]:
+            fp = net.feeder_poles(ent["id"], kfilter)
+            out["table"] = _tbl(["NIN", "pole no", "kind", "type", "condition", "DTC"],
+                                [[x["nin"], x["pole_no"], x["kind"], x["pole_type"], x["pole_condition"], x["dtc"]] for x in fp["poles"]], fp["total"] > len(fp["poles"]))
+            lab = (kfilter + " ") if kfilter else ""
+            return (f"Feeder **{f['name']}** ({tree['substation']['name']}) has **{n_(fp['total'])}** {lab}poles"
+                    f" (feeder total: {n_(p['total'])} — {n_(p['HT'])} HT, {n_(p['LT'])} LT, {n_(p['HT+LT'])} HT+LT)."
+                    + (f"\nShowing {len(fp['poles'])} of {n_(fp['total'])}." if fp["total"] > len(fp["poles"]) else ""))
+        rows = [[d["id"], d["name"], d["code"], d["poles"]["HT"], d["poles"]["LT"], d["poles"]["HT+LT"], d["poles"]["total"], d["orphan_poles"]] for d in f["dtcs"]][:200]
+        assigned = {k: sum(d["poles"][k] for d in f["dtcs"]) for k in ("HT", "LT", "HT+LT", "total")}
+        rows.append(["–", "Feeder line itself (poles not assigned to any DTC)", "–", pd["HT"], pd["LT"], pd["HT+LT"], pd["total"], "–"])
+        rows.append(["", "TOTAL on feeder", "", p["HT"], p["LT"], p["HT+LT"], p["total"], ""])
+        out["table"] = _tbl(["id", "DTC", "code", "HT poles", "LT poles", "HT+LT poles", "total poles", "orphan poles"], rows)
+        return (t("dtcs", lang, n=n_(f["dtc_count"]), scope=f"feeder **{f['name']}** ({tree['substation']['name']})") +
+                f"\nPoles on this feeder: **{n_(p['total'])}** — {n_(p['HT'])} HT, {n_(p['LT'])} LT, {n_(p['HT+LT'])} HT+LT."
+                f"\n• Assigned to the DTCs above: **{n_(assigned['total'])}** ({n_(assigned['HT'])} HT, {n_(assigned['LT'])} LT, {n_(assigned['HT+LT'])} HT+LT)."
+                f"\n• On the feeder line itself, not assigned to any DTC: **{n_(pd['total'])}** ({n_(pd['HT'])} HT, {n_(pd['LT'])} LT, {n_(pd['HT+LT'])} HT+LT)."
+                + ("\nHT poles carry the feeder's 11 kV line, so they are normally attached to the feeder rather than to a single DTC; that is why the DTC rows show few or no HT poles." if pd["HT"] and not assigned["HT"] else ""))
+
+    # substation scope
+    if kinds["feeder"] and not kinds["dtc"] and not kinds["pole"]:
+        out["table"] = _tbl(["id", "feeder", "code", "DTCs", "HT poles", "LT poles", "total poles"],
+                            [[f["id"], f["name"], f["code"], f["dtc_count"], f["poles"]["HT"], f["poles"]["LT"], f["poles"]["total"]] for f in tree["feeders"]])
+        return t("feeders", lang, name=tree["substation"]["name"], n=len(tree["feeders"])) + "\n" + \
+            "\n".join(f"• **{f['name']}** — {f['dtc_count']} DTCs, {f['poles']['total']} poles" for f in tree["feeders"])
+    if kinds["dtc"] and not kinds["pole"]:
+        line_rows = [["–", "Feeder line itself (poles not assigned to any DTC)", "–", f["name"], f["poles_direct"]["HT"], f["poles_direct"]["LT"],
+                      f["poles_direct"]["HT+LT"], f["poles_direct"]["total"]] for f in tree["feeders"] if f["poles_direct"]["total"]]
+        dtc_rows = [[d["id"], d["name"], d["code"], f["name"], d["poles"]["HT"], d["poles"]["LT"], d["poles"]["HT+LT"], d["poles"]["total"]]
+                    for f in tree["feeders"] for d in f["dtcs"]]
+        rows = dtc_rows + line_rows
+        tot = [sum(r[i] for r in rows) for i in (4, 5, 6, 7)]
+        out["table"] = _tbl(["id", "DTC", "code", "feeder", "HT poles", "LT poles", "HT+LT poles", "total poles"],
+                            (dtc_rows + line_rows + [["", "TOTAL", "", "", *tot]])[:400], len(rows) > 399)
+        a = [sum(r[i] for r in dtc_rows) for i in (4, 5, 6, 7)]
+        ln = [sum(r[i] for r in line_rows) for i in (4, 5, 6, 7)]
+        return (t("dtcs", lang, n=n_(len(dtc_rows)), scope=f"**{tree['substation']['name']}** ({len(tree['feeders'])} feeders)") +
+                f" ({n_(sum(1 for r in dtc_rows if r[7] == 0))} have no poles assigned)" +
+                f"\nPoles in this substation: **{n_(tot[3])}** — {n_(tot[0])} HT, {n_(tot[1])} LT, {n_(tot[2])} HT+LT."
+                f"\n• Assigned to DTCs: **{n_(a[3])}** ({n_(a[0])} HT, {n_(a[1])} LT, {n_(a[2])} HT+LT)."
+                f"\n• On the feeder lines, not assigned to any DTC: **{n_(ln[3])}** ({n_(ln[0])} HT, {n_(ln[1])} LT, {n_(ln[2])} HT+LT) — listed as one row per feeder at the end of the table.")
+    return _overview_text(sid, lang, bullets=True, out=out)
+
+
+def _conn_note(d, lang):
+    from collections import Counter
+    if not d["poles"]:
+        return ""
+    c = Counter(p["status"] for p in d["poles"])
+    if not d["asset_id"]:
+        return "\nNo transformer asset is recorded for this DTC, so physical connectivity to it cannot be verified."
+    scope = "" if d["total"] <= len(d["poles"]) else f" (of the {len(d['poles'])} listed)"
+    return (f"\nPhysical connectivity{scope}: {c.get('connected', 0)} connected to the DTC's transformer, "
+            f"{c.get('disconnected', 0)} disconnected from it, {c.get('orphan', 0)} orphan (no live connection).")
+
+
+def _feeder_of(dtc_id):
+    return db.scalar("SELECT f.name FROM distribution_transformer_master m LEFT JOIN feeders f ON f.id = m.feeder_id WHERE m.id = :i", {"i": dtc_id})
+
+
+def _overview_text(sid: int, lang: str, bullets=False, out=None):
+    s = net.substation_summary(sid)
+    p = s["poles"]
+    head = t("overview", lang, name=s["substation"]["name"], feeders=n_(s["feeders"]), dtcs=n_(s["dtcs"]), poles=n_(p["total"]),
+             ht=n_(p["HT"]), lt=n_(p["LT"]), both=n_(p["HT+LT"]), unk=n_(p["UNSPECIFIED"]))
+    tail = t("connected", lang, c=n_(s["poles_connected"]), o=n_(s["poles_orphan"]))
+    if out is not None:
+        out["table"] = _tbl(["metric", "count"], [["feeders", s["feeders"]], ["DTCs", s["dtcs"]], ["poles (total)", p["total"]], ["HT poles", p["HT"]],
+                                                  ["LT poles", p["LT"]], ["HT+LT poles", p["HT+LT"]], ["unspecified poles", p["UNSPECIFIED"]],
+                                                  ["poles assigned to a DTC", s["poles_on_dtc"]], ["poles on feeder only", s["poles_feeder_only"]],
+                                                  ["connected poles", s["poles_connected"]], ["orphan poles", s["poles_orphan"]]])
+    return head + "\n" + tail
+
+
+_NL = {}
+
+
+def _nl2sql(message: str):
+    from nl2sql import NL2SQL
+    if "e" not in _NL:
+        _NL["e"] = NL2SQL(db.engine())
+    try:
+        return _NL["e"].answer(message)
+    except Exception as e:
+        log.warning("nl2sql failed: %s", e)
+        return None
+
+
+# ------------------------------------------------------------------------- entrypoint
+SQL_REQUEST = re.compile(r"\b(show|give|display|see|what)\b.*\b(sql|query|queries|tables? used)\b|\bsql (used|query)\b|एसक्यूएल", re.I)
+
+
+def _tables_of(stmts):
+    import sqlglot
+    from sqlglot import exp
+    seen = []
+    for s in stmts:
+        try:
+            for tb in sqlglot.parse_one(s, read="postgres").find_all(exp.Table):
+                if tb.name and tb.name not in seen:
+                    seen.append(tb.name)
+        except Exception:
+            pass
+    return seen
+
+
+def answer(message: str, session_id: str | None = None):
+    sid, session = get_session(session_id)
+    message = (message or "").strip()[:1000]
+    lang = detect_language(message)
+    db.start_trace()
+    out = {}
+    mode = "rules"
+
+    if SQL_REQUEST.search(message) and session["last_sql"]:
+        sql = session["last_sql"]
+        text = ("The SQL behind my previous answer:\n\n" + "\n\n".join(f"```sql\n{s}\n```" for s in sql) +
+                "\n\nTables used: " + ", ".join(_tables_of(sql)))
+        return {"session_id": sid, "language": lang, "mode": "info", "answer": text, "table": None, "diagram": None, "map": None,
+                "sql": sql, "tables": _tables_of(sql)}
+
+    text = None
+    if config.LLM_ENABLED:
+        try:
+            text = llm_answer(message, session, out)
+            mode = "llm"
+        except Exception as e:
+            log.warning("LLM path failed (%s: %s) - using rule engine", type(e).__name__, str(e)[:200])
+            out.clear()
+            db.start_trace()
+            mode = "rules (llm unavailable)"
+    if text is None:
+        try:
+            text = rule_answer(message, lang, session, out)
+        except Exception as e:
+            log.exception("rule engine error")
+            text = f"I hit a database error while answering: {str(getattr(e, 'orig', e)).splitlines()[0][:200]}"
+    if text is None:
+        from nl2sql import SUGGESTIONS
+        text = SUGGESTIONS + "\n• Show the complete diagram of substation 33KV PANNALALNAGAR\n• Identify orphan poles in 33KV PANNALALNAGAR"
+
+    trace = [s for s in db.get_trace() if "information_schema" not in s and "pg_class" not in s]
+    if out.get("generic_sql"):
+        trace.append(out["generic_sql"])
+    seen = []
+    for s in trace:
+        if s not in seen:
+            seen.append(s)
+    session["last_sql"] = seen[-6:]
+    session["history"] += [{"role": "user", "content": message}, {"role": "assistant", "content": text}]
+    session["history"] = session["history"][-12:]
+    return {"session_id": sid, "language": lang, "mode": mode, "answer": text, "table": out.get("table"),
+            "diagram": out.get("diagram"), "map": out.get("map"), "sql": seen[-6:], "tables": _tables_of(seen[-6:]),
+            "context": {k: v for k, v in session["ctx"].items() if k in ("substation", "feeder", "dtc")}}

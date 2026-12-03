@@ -12,6 +12,7 @@ from sqlalchemy.orm import sessionmaker
 from dotenv import load_dotenv
 import os
 import json
+from nl2sql import NL2SQL, SUGGESTIONS
 
 # Load environment variables
 load_dotenv()
@@ -41,6 +42,8 @@ except Exception as e:
     logger.error(f"Database connection failed: {e}")
     engine = None
 
+nl_engine = NL2SQL(engine) if engine else None
+
 # ==================== API ENDPOINTS ====================
 
 @app.route('/api/health', methods=['GET'])
@@ -64,12 +67,28 @@ def chat():
             return jsonify({'error': 'Empty message'}), 400
         
         # Process user query
-        response = process_query(user_message)
+        sql = None
+        response = None
+        if nl_engine and user_message.lower().strip(' ?!.') not in ('help', 'hi', 'hello'):
+            try:
+                result = nl_engine.answer(user_message)
+            except Exception as e:
+                logger.error(f"NL2SQL error: {e}")
+                result = None
+            if result:
+                response, sql = result['text'], result['sql']
+            elif any(w in user_message.lower() for w in ('status', 'health')):
+                response = process_query(user_message)
+            else:
+                response = SUGGESTIONS
+        if response is None:
+            response = process_query(user_message)
         
         return jsonify({
             'success': True,
             'message': user_message,
             'response': response,
+            'sql': sql,
             'timestamp': datetime.now().isoformat()
         })
     
@@ -88,7 +107,7 @@ def get_assets():
         with engine.connect() as connection:
             query = text("SELECT id, nin, asset_type, asset_type_code, latitude, longitude FROM assets LIMIT 50")
             result = connection.execute(query)
-            columns = [col[0] for col in result.description] if result.description else []
+            columns = list(result.keys())
             rows = [dict(zip(columns, row)) for row in result.fetchall()]
             
             return jsonify({
@@ -111,7 +130,7 @@ def get_stats():
         with engine.connect() as connection:
             stats = {}
             
-            tables_to_count = ['assets', 'sites', 'poles', 'asset_connections', 'distribution_transformer_master', 'sub_stations']
+            tables_to_count = ['assets', 'sites', 'pole_asset', 'asset_connections', 'distribution_transformer_master', 'sub_stations']
             
             for table in tables_to_count:
                 try:
@@ -119,7 +138,8 @@ def get_stats():
                     result = connection.execute(query)
                     count = result.fetchone()[0]
                     stats[table] = count
-                except:
+                except Exception:
+                    connection.rollback()
                     stats[table] = 0
             
             return jsonify({
@@ -155,7 +175,7 @@ def search():
                 LIMIT 20
             """)
             results = connection.execute(query, {'term': f'%{search_term}%'})
-            columns = [col[0] for col in results.description] if results.description else []
+            columns = list(results.keys())
             rows = [dict(zip(columns, row)) for row in results.fetchall()]
             
             return jsonify({
@@ -248,7 +268,6 @@ def handle_asset_query(message):
                 LIMIT 10
             """)
             result = connection.execute(query)
-            columns = [col[0] for col in result.description]
             
             response = "📦 **Asset Types Distribution:**\n\n"
             for row in result:
