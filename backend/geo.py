@@ -30,7 +30,8 @@ def map_data(substation_id: int | None = None, feeder_id: int | None = None, dtc
     if dtc_id:
         where, sc = "s.dtc_id = :sc", dtc_id
     elif feeder_id:
-        where, sc = "s.feeder_id = :sc", feeder_id
+        # same ownership rule as network.substation_tree(): a DTC's poles belong to the DTC's own feeder
+        where, sc = "((s.dtc_id IS NULL AND s.feeder_id = :sc) OR (m.is_delete = 0 AND m.feeder_id = :sc))", feeder_id
     else:
         where, sc = "s.substation_id = :sc", substation_id
     params = {"sc": sc}
@@ -46,7 +47,8 @@ def map_data(substation_id: int | None = None, feeder_id: int | None = None, dtc
         SELECT f.id, f.name, f.code,
                (SELECT count(*) FROM distribution_transformer_master m WHERE m.feeder_id = f.id AND m.is_delete = 0) AS dtcs,
                (SELECT count(*) FROM sites s JOIN pole_asset p ON p.site_id = s.id AND """ + _LIVE_POLE + """
-                 WHERE s.feeder_id = f.id AND s."isDelete" IS NOT TRUE) AS poles
+                 LEFT JOIN distribution_transformer_master m ON m.id = s.dtc_id
+                 WHERE ((s.dtc_id IS NULL AND s.feeder_id = f.id) OR (m.is_delete = 0 AND m.feeder_id = f.id)) AND s."isDelete" IS NOT TRUE) AS poles
         FROM feeders f WHERE f.sub_station_id = :ss AND f.is_delete = 0 AND (CAST(:fid AS int) IS NULL OR f.id = :fid)
         ORDER BY f.name""", {"ss": substation_id, "fid": feeder_id})
 
@@ -68,9 +70,11 @@ def map_data(substation_id: int | None = None, feeder_id: int | None = None, dtc
 
     poles = db.records(f"""
         SELECT a.id AS asset_id, a.nin, p.painted_pole_number AS pole_no, {net.KIND} AS kind, p.pole_type, p.pole_condition,
-               p.voltage_level, a.latitude AS lat, a.longitude AS lon, s.dtc_id, s.feeder_id,
+               p.voltage_level, a.latitude AS lat, a.longitude AS lon, s.dtc_id,
+               COALESCE(CASE WHEN m.is_delete = 0 THEN m.feeder_id END, s.feeder_id) AS feeder_id,
                EXISTS (SELECT 1 FROM asset_connections c WHERE {net.ACTIVE_CONN} AND (c.from_asset_id = a.id OR c.to_asset_id = a.id)) AS connected
         FROM sites s JOIN pole_asset p ON p.site_id = s.id AND {_LIVE_POLE} JOIN assets a ON a.id = p.asset_id
+        LEFT JOIN distribution_transformer_master m ON m.id = s.dtc_id
         WHERE {where} AND s."isDelete" IS NOT TRUE AND {_HAS_XY}
         ORDER BY a.id LIMIT {MAX_POLES + 1}""", params, limit=MAX_POLES + 1)
     truncated = len(poles) > MAX_POLES
@@ -78,7 +82,7 @@ def map_data(substation_id: int | None = None, feeder_id: int | None = None, dtc
     for p in poles:
         p["lat"], p["lon"] = float(p["lat"]), float(p["lon"])
     total_poles = db.scalar(f"""SELECT count(*) FROM sites s JOIN pole_asset p ON p.site_id = s.id AND {_LIVE_POLE}
-                                WHERE {where} AND s."isDelete" IS NOT TRUE""", params)
+                                LEFT JOIN distribution_transformer_master m ON m.id = s.dtc_id WHERE {where} AND s."isDelete" IS NOT TRUE""", params)
 
     ids = [p["asset_id"] for p in poles] + [d["asset_id"] for d in dtcs if d["lat"] is not None]
     if substation["has_location"]:
@@ -107,6 +111,7 @@ def map_data(substation_id: int | None = None, feeder_id: int | None = None, dtc
             "connections_drawn": len(lines), "connections_involving_scope": all_conn,
             "connections_not_drawn": max(all_conn - len(lines), 0),
             "orphan_poles": sum(1 for p in poles if not p["connected"]), "truncated": truncated,
+            "by_kind": {k: sum(1 for p in poles if p["kind"] == k) for k in ("HT", "LT", "HT+LT", "UNSPECIFIED")},
         },
         "notes": ["Lines are drawn only from live asset_connections records; assets with no record are shown as 'connection unknown'.",
                   "Feeders have no coordinates in the database and are shown as groups, not on the map."],

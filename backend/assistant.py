@@ -58,8 +58,8 @@ T = {  # rule-engine answer templates
     "ambiguous": {"en": "Several {kind}s match — which one do you mean?", "mr": "अनेक {kind} जुळतात — कोणते अभिप्रेत आहे?"},
     "diagram": {"en": "Here is the interactive network diagram for **{name}**. Expand a DTC to load its poles; red items are orphan / disconnected / missing.",
                 "mr": "**{name}** चा परस्परसंवादी नेटवर्क आराखडा खाली आहे. खांब पाहण्यासाठी डीटीसी उघडा; लाल घटक अनाथ / तुटलेले / गहाळ आहेत."},
-    "map": {"en": "Map for **{name}**: {located} of {total} poles have coordinates and are plotted; {dtcs} DTCs ({dtc_xy} located). {lines} connection lines are drawn from recorded connections only; {orphan} plotted poles have no connection record, so their connection is unknown (not drawn).",
-            "mr": "**{name}** चा नकाशा: {total} पैकी {located} खांबांचे निर्देशांक उपलब्ध असून ते दाखवले आहेत; {dtcs} डीटीसी ({dtc_xy} स्थान उपलब्ध). {lines} जोडणी रेषा फक्त नोंदवलेल्या जोडण्यांवरून काढल्या आहेत; {orphan} खांबांची जोडणी नोंद नाही म्हणून ती अज्ञात आहे (रेषा नाही)."},
+    "map": {"en": "Map for **{name}**: {located} of {total} poles have coordinates and are plotted (**{ht} HT**, **{lt} LT**, **{both} HT+LT**); {dtcs} DTCs ({dtc_xy} located). {lines} connection lines are drawn from recorded connections only; {orphan} plotted poles have no connection record, so their connection is unknown (not drawn).",
+            "mr": "**{name}** चा नकाशा: {total} पैकी {located} खांबांचे निर्देशांक उपलब्ध असून ते दाखवले आहेत (**{ht} एचटी**, **{lt} एलटी**, **{both} एचटी+एलटी**); {dtcs} डीटीसी ({dtc_xy} स्थान उपलब्ध). {lines} जोडणी रेषा फक्त नोंदवलेल्या जोडण्यांवरून काढल्या आहेत; {orphan} खांबांची जोडणी नोंद नाही म्हणून ती अज्ञात आहे (रेषा नाही)."},
     "issues": {"en": "Connection check for **{name}**:", "mr": "**{name}** साठी जोडणी तपासणी:"},
     "need_entity": {"en": "I couldn't match a substation, feeder or DTC from your message. Please give a name or code that exists in the database (e.g. \"33KV PANNALALNAGAR\").",
                     "mr": "कोणते उपकेंद्र, फीडर किंवा डीटीसी? कृपया नाव किंवा कोड द्या (उदा. \"33KV PANNALALNAGAR\")."},
@@ -350,7 +350,7 @@ def _map_payload(sub_id, feeder_id, dtc_id, session):
     session["ctx"]["substation"] = {"id": d["substation"]["id"], "name": d["substation"]["name"]}
     req = {"substation_id": d["substation"]["id"], "feeder_id": feeder_id, "dtc_id": dtc_id, "name": name, "scope": d["scope"]}
     info = {"name": name, "total": st["poles_total"], "located": st["poles_on_map"], "dtcs": st["dtcs"],
-            "dtc_xy": st["dtcs"] - st["dtcs_without_coordinates"], "lines": st["connections_drawn"], "orphan": st["orphan_poles"]}
+            "dtc_xy": st["dtcs"] - st["dtcs_without_coordinates"], "lines": st["connections_drawn"], "orphan": st["orphan_poles"], "ht": st["by_kind"]["HT"], "lt": st["by_kind"]["LT"], "both": st["by_kind"]["HT+LT"]}
     return req, info
 
 
@@ -443,7 +443,12 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
         res = _map_payload(sid, ent["id"] if kind == "feeder" else None, ent["id"] if kind == "dtc" else None, session)
         if not res:
             return t("need_entity", lang)
-        out["map"] = res[0]
+        if kind == "substation":          # every feeder of the substation: pole counts by type per feeder
+            tr = net.substation_tree(sid)
+            rows = [[f["name"], f["dtc_count"], f["poles"]["HT"], f["poles"]["LT"], f["poles"]["HT+LT"], f["poles"]["total"]] for f in tr["feeders"]]
+            rows.append(["TOTAL", *[sum(r[i] for r in rows) for i in range(1, 6)]])
+            out["table"] = _tbl(["feeder", "DTCs", "HT poles", "LT poles", "HT+LT poles", "total poles"], rows)
+        out["map"] = {**res[0], "kinds": ([k for k, w in (("HT", ht), ("LT", lt)) if w] or None)}
         return t("map", lang, **res[1])
 
     if wants_diagram:

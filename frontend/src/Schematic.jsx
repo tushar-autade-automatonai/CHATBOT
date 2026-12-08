@@ -2,12 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { fmt } from './api.js'
 
 const W = 1100, PAD = 50
-const FEEDER_COLORS = ['#38bdf8', '#f472b6', '#a3e635', '#fbbf24', '#c084fc', '#2dd4bf', '#fb7185', '#60a5fa']
+const FEEDER_COLORS = ['#38bdf8', '#f472b6', '#a3e635', '#fbbf24', '#c084fc', '#2dd4bf', '#e2e8f0', '#60a5fa']
 const KCOL = { HT: '#f97316', LT: '#10b981', 'HT+LT': '#14b8a6' }
 const short = (t, n) => (t.length > n ? t.slice(0, n - 1) + '…' : t)
 
 // Interactive digital network diagram from real coordinates + recorded connections (wheel = zoom, drag = pan).
-export default function Schematic({ data }) {
+export default function Schematic({ data, on = { ht: true, lt: true, both: true, dtc: true, lines: true } }) {
   const svg = useRef(null)
   const [t, setT] = useState({ x: 0, y: 0, k: 1 })
   const drag = useRef(null)
@@ -114,20 +114,20 @@ export default function Schematic({ data }) {
         </defs>
         <rect width={W} height={H} fill="url(#grid)" />
         <g clipPath="url(#frame)"><g transform={`translate(${t.x} ${t.y}) scale(${k})`}>
-          <g strokeLinecap="round">
+          {on.lines && <g strokeLinecap="round">
             {data.lines.map((l) => {
               const a = pos[l.from], b = pos[l.to]
               return a && b ? <line key={l.id} x1={a[0]} y1={a[1]} x2={b[0]} y2={b[1]} stroke={col(feederOf[l.from] ?? feederOf[l.to])} strokeWidth={2 / k} opacity="0.85" /> : null
             })}
-          </g>
-          {data.poles.map((p) => {
+          </g>}
+          {data.poles.filter((p) => on[p.kind === 'HT' ? 'ht' : p.kind === 'HT+LT' ? 'both' : 'lt']).map((p) => {
             const [x, y] = pos[p.asset_id]
             const r = (p.kind === 'HT' ? 4.6 : 3.4) / Math.sqrt(k)
             return <g key={p.asset_id}><title>{`${p.kind} pole ${p.pole_no || p.nin}${p.connected ? '' : ' — connection unknown'}`}</title>
               {!p.connected && <circle cx={x} cy={y} r={r * 2.1} fill="none" stroke="#ff4d4d" strokeWidth={1.3 / k} strokeDasharray={`${2 / k} ${2 / k}`} />}
               <circle cx={x} cy={y} r={r} fill={KCOL[p.kind] || '#10b981'} stroke="#08131f" strokeWidth={1 / k} /></g>
           })}
-          {data.dtcs.filter((d) => d.lat != null).map((d) => {
+          {on.dtc && data.dtcs.filter((d) => d.lat != null).map((d) => {
             const [x, y] = pos[d.asset_id], z = 7.5 / Math.sqrt(k)
             return <g key={d.id}><title>{`DTC ${d.name} (${d.code})`}</title>
               <rect x={x - z} y={y - z} width={2 * z} height={2 * z} transform={`rotate(45 ${x} ${y})`} fill="#8b5cf6" stroke="#e9d5ff" strokeWidth={1.5 / k} />
