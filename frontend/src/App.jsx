@@ -3,12 +3,14 @@ import { api } from './api.js'
 import Dashboard from './Dashboard.jsx'
 import Chat from './Chat.jsx'
 import NetworkDiagram from './NetworkDiagram.jsx'
-import MapView from './MapView.jsx'
+import GisMap from './GisMap.jsx'
+import HierarchyView from './HierarchyView.jsx'
 
 const TABS = [
   ['chat', '💬', 'Assistant'],
   ['diagram', '🕸️', 'Network Diagram'],
-  ['map', '🗺️', 'Map'],
+  ['map', '🗺️', 'GIS Map'],
+  ['hierarchy', '🌳', 'Hierarchy'],
   ['dashboard', '📊', 'Dashboard'],
 ]
 
@@ -24,7 +26,8 @@ class Boundary extends React.Component {
 export default function App() {
   const [tab, setTab] = useState('chat')
   const [diagram, setDiagram] = useState(null) // {substation_id, name, focus_dtc_id}
-  const [mapReq, setMapReq] = useState(null)   // {substation_id, feeder_id, dtc_id, name}
+  const [mapReq, setMapReq] = useState(null)   // {substation_id, feeder_id, dtc_id, focus_asset_id, name}
+  const [hierReq, setHierReq] = useState(null)
   const [health, setHealth] = useState(null)
 
   useEffect(() => {
@@ -36,6 +39,7 @@ export default function App() {
 
   const openDiagram = (d) => { setDiagram(d); setTab('diagram') }
   const openMap = (m) => { setMapReq({ ...m }); setTab('map') }
+  const openHier = (h) => { setHierReq({ ...h }); setTab('hierarchy') }
   const ok = health?.status === 'ok'
 
   return (
@@ -48,8 +52,9 @@ export default function App() {
           ))}
         </nav>
         <div className="side-foot">
-          <div>Mode: <b>{health?.mode === 'llm' ? 'AI (LLM + tools)' : 'Rule engine'}</b></div>
-          <div className="muted">Read-only database access</div>
+          <div>Mode: <b>{health?.mode === 'llm' ? 'AI (Claude + tools)' : health?.mode === 'rules + local LLM' ? 'Rules + local LLM' : 'Rule engine'}</b></div>
+          {health?.llm?.model && <div className="muted">Local model: {health.llm.model} {health.llm.ready ? '✓' : '(not running)'}</div>}
+          <div className="muted">DB: {health?.db_name || '–'} · read-only</div>
         </div>
       </aside>
       <div className="main">
@@ -58,9 +63,10 @@ export default function App() {
           <span className={`pill ${ok ? 'live' : 'off'}`}><i />{ok ? 'LIVE' : 'OFFLINE'}</span>
         </header>
         <main className="content">
-          <div className={`fill pane ${tab !== 'chat' ? 'off' : ''}`}><Boundary><Chat onDiagram={openDiagram} onMap={openMap} /></Boundary></div>
+          <div className={`fill pane ${tab !== 'chat' ? 'off' : ''}`}><Boundary><Chat onDiagram={openDiagram} onMap={openMap} onHierarchy={openHier} /></Boundary></div>
           <div className={`fill pane ${tab !== 'diagram' ? 'off' : ''}`}><Boundary><NetworkDiagram request={diagram} active={tab === 'diagram'} /></Boundary></div>
-          <div className={`fill pane ${tab !== 'map' ? 'off' : ''}`}><Boundary><MapView request={mapReq} active={tab === 'map'} /></Boundary></div>
+          <div className={`fill pane ${tab !== 'map' ? 'off' : ''}`}><Boundary><GisMap request={mapReq} active={tab === 'map'} /></Boundary></div>
+          <div className={`fill pane scroll ${tab !== 'hierarchy' ? 'off' : ''}`}><Boundary><HierarchyView request={hierReq} onMap={openMap} /></Boundary></div>
           <div className={`fill pane scroll ${tab !== 'dashboard' ? 'off' : ''}`}><Boundary><Dashboard onOpen={(id, name) => openDiagram({ substation_id: id, name })} onMap={openMap} /></Boundary></div>
         </main>
       </div>

@@ -20,6 +20,7 @@ def test_map_lines_come_only_from_recorded_connections():
     pos = {p["asset_id"]: (p["lat"], p["lon"]) for p in d["poles"]}
     pos.update({x["asset_id"]: (x["lat"], x["lon"]) for x in d["dtcs"] if x["lat"] is not None})
     pos[d["substation"]["asset_id"]] = (d["substation"]["lat"], d["substation"]["lon"])
+    pos.update({e["asset_id"]: (e["lat"], e["lon"]) for e in d["equipment"]})   # pillars / RMUs / switches (own coordinates)
     for l in d["lines"]:                                        # endpoints are the assets' own coordinates, not interpolated
         assert tuple(l["a"]) == pos[l["from"]] and tuple(l["b"]) == pos[l["to"]]
 
@@ -175,7 +176,11 @@ def test_abbreviated_feeder_pole_question():
     from backend import assistant
     d = assistant.answer("HT POLES IN SBH FEEDER", None)
     assert "couldn't work out" not in d["answer"] and "SBH Colony" in d["answer"]
-    assert "73** HT poles" in d["answer"] and len(d["table"]["rows"]) == 73
-    assert all(r[2] == "HT" for r in d["table"]["rows"])
+    # HT poles = the feeder line's HT and HT+LT poles (hierarchy definition: Substation -> Feeder -> HT pole -> DTC -> LT pole)
+    from backend import hierarchy
+    fid = next(f["id"] for f in hierarchy.substation_hierarchy(1)["feeders"] if "SBH" in f["name"])
+    n = hierarchy.feeder_ht_poles(fid)["total"]
+    assert f"**{n}** HT poles" in d["answer"] and len(d["table"]["rows"]) == n
+    assert all(r[2] in ("HT", "HT+LT") for r in d["table"]["rows"])
     a = assistant.answer("poles in sbh feeder", None)
     assert "351** poles" in a["answer"] and "feeder total: 351" in a["answer"]

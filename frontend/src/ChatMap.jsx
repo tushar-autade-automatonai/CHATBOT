@@ -4,6 +4,7 @@ import 'leaflet/dist/leaflet.css'
 import { api, fmt } from './api.js'
 import { plotMap } from './MapView.jsx'
 import Schematic from './Schematic.jsx'
+import { tileStatus, defaultBase, makeBase } from './basemap.js'
 
 // Live map shown inside a chat answer (same real data and drawing as the Map tab)
 export default function ChatMap({ req }) {
@@ -34,13 +35,14 @@ export default function ChatMap({ req }) {
   useEffect(() => {
     if (!data || view !== 'map' || !el.current) return
     const m = L.map(el.current, { preferCanvas: true }).setView([19.75, 75.7], 7)
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(m)
+    let alive = true
+    tileStatus().then((st) => { const b = makeBase(defaultBase(st), st); if (b && alive) b.addTo(m) })
     const names = { dtc: {}, feeder: {} }
     data.dtcs.forEach((d) => { names.dtc[d.id] = d.name })
     data.feeders.forEach((f) => { names.feeder[f.id] = f.name })
     plotMap(m, shown, names, { sub: true, dtc: on.dtc, ht: on.ht, lt: on.lt, both: on.both, lines: on.lines, unk: false })
     setTimeout(() => m.invalidateSize(), 100)
-    return () => m.remove()
+    return () => { alive = false; m.remove() }
   }, [shown, view, on])
 
   if (err) return <div className="muted">Map unavailable: {err}</div>

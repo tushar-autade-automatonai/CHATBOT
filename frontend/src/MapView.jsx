@@ -72,7 +72,8 @@ export default function MapView({ request, active }) {
   // map instance (canvas renderer: thousands of poles stay responsive)
   useEffect(() => {
     map.current = L.map(el.current, { preferCanvas: true, zoomControl: true }).setView([19.75, 75.7], 7)
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(map.current)
+    const mm = map.current
+    import('./basemap.js').then(({ tileStatus, defaultBase, makeBase }) => tileStatus().then((st) => { const b = makeBase(defaultBase(st), st); if (b && map.current === mm) b.addTo(mm) }))
     return () => { map.current.remove(); map.current = null }
   }, [])
   useEffect(() => { if (active && map.current) setTimeout(() => map.current.invalidateSize(), 80) }, [active])

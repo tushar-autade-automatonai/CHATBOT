@@ -134,6 +134,9 @@ def _datasets(f, include_poles):
             ("Substations", ["Substation", "Code", "Feeders", "DTCs", "Poles"], [(r["name"], r["code"], r["feeders"], r["dtcs"], r["poles"]) for r in d["by_substation"]]),
             ("Feeders", ["Feeder", "Code", "Substation", "DTCs", "Poles"], [(r["name"], r["code"], r["substation"], r["dtcs"], r["poles"]) for r in d["by_feeder"]]),
             ("DTCs", ["DTC", "Code", "Feeder", "Substation", "Poles"], [(r["name"], r["code"], r["feeder"], r["substation"], r["poles"]) for r in d["by_dtc"]])]
+    if "substation" in d["filters"] and include_poles:     # full Substation -> Feeder -> HT pole -> DTC -> LT pole breakdown
+        from . import hierarchy
+        sets += hierarchy.export_rows(d["filters"]["substation"])
     if include_poles:
         pr = pole_rows(f)
         cols = ["Substation", "Feeder", "DTC", "NIN", "Pole number", "Type", "Structure", "Condition", "Latitude", "Longitude", "Connection"]

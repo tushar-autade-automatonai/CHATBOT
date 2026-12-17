@@ -14,7 +14,7 @@ import re
 import uuid
 from cachetools import TTLCache
 
-from . import config, db, geo, llm, network as net, schema_ctx, sqlguard
+from . import config, db, geo, hierarchy, llm, local_llm, network as net, schema_ctx, sqlguard
 
 log = logging.getLogger("msedcl.assistant")
 
@@ -380,6 +380,14 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
     ctx = session["ctx"]
     text = to_english_keywords(message).lower()
     kinds = _kinds_in(text)
+
+    # a specific pole by NIN ("4675/044211/201/HT/PL/054") or painted pole number ("pole number 123")
+    ident = _pole_ident(message)
+    if ident:
+        r = _pole_answer(ident, session, out)
+        if r:
+            return r
+
     kind, ents, ambiguous = find_scope(text, ctx)
 
     # org-scoped generic question ("substations in Jalna division") -> schema-aware counting engine
@@ -416,6 +424,8 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
         return None
 
     ent = ents[0]
+    if ent.get("from_ctx") and not DOMAIN_WORDS.search(text):
+        return None                     # nothing about the network in this message: don't answer it with the previous entity
     if not ent.get("from_ctx"):
         own = set(net._norm(ent["name"]))
         kinds = _kinds_in(" ".join(w for w in re.findall(r"\S+", text) if re.sub(r"\W", "", w) not in own))
@@ -428,14 +438,26 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
 
     ctx[kind] = {"id": ent["id"], "name": ent["name"]}
     sid = _sub_of(kind, ent)
+    # attribute filters / aggregates the fixed intents don't model -> let the local model write the SQL, with the entity as context
+    own_words = set(net._norm(ent["name"]))
+    rest = " ".join(w for w in re.findall(r"\S+", text) if re.sub(r"\W", "", w) not in own_words)
+    if (ATTR_WORDS.search(rest) and not session.get("_rules_only") and config.LLM_PROVIDER == "ollama"
+            and not (wants_map or wants_diagram or wants_issues or wants_hier) and local_llm.available()):
+        out["prefer_llm"] = True
+        return None
     if sid:
         info = net.substation_info(sid)
         if info:
             ctx["substation"] = {"id": info["id"], "name": info["name"]}
 
-    ht = bool(re.search(r"\bht\b|high[- ]tension|11\s?kv", text))
+    ht = bool(re.search(r"\bht\b|high[- ]tension", text))          # not "11kv": feeder names contain it
     lt = bool(re.search(r"\blt\b|low[- ]tension", text))
     kfilter = "HT" if ht and not lt else ("LT" if lt and not ht else None)
+
+    if RANK_WORDS.search(text) and sid and kind in ("substation", "feeder") and not (wants_map or wants_diagram or wants_issues or wants_hier):
+        r = _rank_answer(kind, ent, sid, text, kinds, out)
+        if r:
+            return r
 
     if wants_map:
         if not sid:
@@ -486,6 +508,9 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
         out["table"] = _tbl(["issue", "NIN / name", "pole no / code"], rows)
         return "\n".join(lines)
 
+    if wants_hier and sid and kind == "substation":
+        return _hierarchy_answer(sid, session, out)
+
     if wants_hier and sid:
         tree = net.substation_tree(sid)
         out["diagram"] = {"substation_id": sid, "name": tree["substation"]["name"]}
@@ -498,6 +523,36 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
         out["table"] = _tbl(["feeder", "code", "DTCs", "HT poles", "LT poles", "total poles"],
                             [[f["name"], f["code"], f["dtc_count"], f["poles"]["HT"], f["poles"]["LT"], f["poles"]["total"]] for f in tree["feeders"]])
         return "\n".join(lines)
+
+    if kind == "dtc" and (re.search(r"\b(feed|feeds|fed|feeding|supply|supplies|source|tap)\b", text) or (ht and kinds["pole"] and not lt)):
+        h = hierarchy.dtc_lt_poles(ent["id"], page_size=1)
+        fb = h["fed_by_ht_poles"]
+        d0 = h["dtc"]
+        if not d0["asset_id"]:
+            return (f"DTC **{d0['name']}** (code {d0['code']}, feeder {d0['feeder']}) has no transformer asset in the database, "
+                    "so the HT pole feeding it cannot be determined from recorded connections.")
+        if not fb:
+            return (f"No live connection record joins DTC **{d0['name']}** (code {d0['code']}, feeder {d0['feeder']}) to an HT pole, "
+                    "so the database does not say which HT pole feeds it.")
+        out["table"] = _tbl(["HT pole NIN", "pole no", "kind", "latitude", "longitude"], [[x["nin"], x["pole_no"], x["kind"], x["lat"], x["lon"]] for x in fb])
+        res = _map_payload(d0["sub_station_id"], None, ent["id"], session)
+        if res:
+            out["map"] = {**res[0], "focus_asset_id": fb[0]["asset_id"]}
+        return (f"DTC **{d0['name']}** (code {d0['code']}, feeder **{d0['feeder']}**) is fed from **{len(fb)}** HT pole(s) by recorded connection: "
+                + ", ".join(f"**{x['nin'] or x['pole_no']}**" for x in fb) + f". It has **{n_(h['lt_total'])}** LT poles.")
+
+    if kind == "feeder" and ht and not lt and kinds["pole"] and not kinds["dtc"]:
+        h = hierarchy.feeder_ht_poles(ent["id"], page_size=300)
+        rows = [[p["nin"], p["pole_no"], p["kind"], p["pole_type"], p["pole_condition"], p["latitude"], p["longitude"], p["connections"],
+                 ", ".join(x["name"] for x in p["feeds_dtcs"]) or "–"] for p in h["poles"]]
+        out["table"] = _tbl(["NIN", "pole no", "kind", "type", "condition", "latitude", "longitude", "connections", "feeds DTC"], rows, h["total"] > len(rows))
+        res = _map_payload(_sub_of("feeder", ent), ent["id"], None, session)
+        if res:
+            out["map"] = {**res[0], "kinds": ["HT"]}
+        feeding = sum(1 for p in h["poles"] if p["feeds_dtcs"])
+        return (f"Feeder **{h['feeder']['name']}** ({h['feeder']['substation']}) has **{n_(h['total'])}** HT poles on its line "
+                f"(HT and HT+LT poles not assigned to a DTC). {n_(feeding)} of the listed poles feed a DTC through a recorded connection."
+                + (f"\nShowing {len(rows)} of {n_(h['total'])}." if h["total"] > len(rows) else ""))
 
     if kind == "dtc":
         d = net.dtc_detail(ent["id"], page_size=100, kind=kfilter)
@@ -561,6 +616,171 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
     return _overview_text(sid, lang, bullets=True, out=out)
 
 
+DOMAIN_WORDS = re.compile(r"\b(poles?|feeders?|dtcs?|transformers?|sub[- ]?stations?|ht|lt|connect\w*|map|diagram|hierarchy|network|"
+                          r"its?|their|them|this|that|those|these|same|there|count|how many|list|show|total|location|where|orphan\w*|"
+                          r"nin|code|capacity|condition|height|details?|summary|which|more|also|and)\b")
+RANK_WORDS = re.compile(r"\b(most|highest|maximum|max|top|largest|biggest|least|fewest|lowest|minimum|min|smallest)\b")
+
+
+def _rank_answer(kind, ent, sid, text, kinds, out):
+    """'Which DTC / feeder has the most (or fewest) LT poles / HT poles / DTCs / orphan poles?' answered from the hierarchy counts."""
+    tree = net.substation_tree(sid)
+    asc = bool(re.search(r"\b(least|fewest|lowest|minimum|min|smallest)\b", text))
+    m = re.search(r"\bwhich\s+(dtc|transformer|feeder)", text)
+    target = ("feeder" if m.group(1) == "feeder" else "dtc") if m else ("dtc" if kind == "feeder" or kinds["dtc"] else "feeder")
+    if target == "feeder" and kind == "feeder":
+        return None
+    lt, ht = re.search(r"\blt\b|low[- ]tension", text), re.search(r"\bht\b|high[- ]tension", text)
+    if target == "feeder":
+        items = tree["feeders"]
+        name = lambda x: x["name"]
+        if kinds["dtc"] and not kinds["pole"]:
+            label, val = "DTCs", lambda x: x["dtc_count"]
+        elif lt and not ht:
+            label, val = "LT poles", lambda x: x["poles"]["LT"] + x["poles"]["HT+LT"]
+        elif ht and not lt:
+            label, val = "HT poles", lambda x: x["poles_direct"]["HT"] + x["poles_direct"]["HT+LT"]
+        else:
+            label, val = "poles", lambda x: x["poles"]["total"]
+        scope = f"substation **{tree['substation']['name']}**"
+    else:
+        items = [d for f in tree["feeders"] for d in f["dtcs"] if kind == "substation" or f["id"] == ent["id"]]
+        name = lambda x: f"{x['name']} ({x['code']})"
+        if re.search(r"\borphan", text):
+            label, val = "orphan poles", lambda x: x["orphan_poles"]
+        elif ht and not lt:
+            label, val = "HT poles", lambda x: x["poles"]["HT"] + x["poles"]["HT+LT"]
+        elif lt and not ht:
+            label, val = "LT poles", lambda x: x["poles"]["LT"] + x["poles"]["HT+LT"]
+        else:
+            label, val = "poles", lambda x: x["poles"]["total"]
+        scope = f"feeder **{ent['name']}**" if kind == "feeder" else f"substation **{tree['substation']['name']}**"
+    if not items:
+        return f"There are no {target}s recorded under {scope}."
+    ranked = sorted(items, key=lambda x: (val(x), name(x)) if asc else (-val(x), name(x)))
+    best = val(ranked[0])
+    top = [x for x in ranked if val(x) == best]
+    out["table"] = _tbl([target.upper() if target == "dtc" else "feeder", label], [[name(x), val(x)] for x in ranked[:25]], len(ranked) > 25)
+    word = "fewest" if asc else "most"
+    who = ", ".join(f"**{name(x)}**" for x in top[:5]) + (f" and {len(top) - 5} more" if len(top) > 5 else "")
+    return (f"Among the {len(items)} {target.upper() + 's' if target == 'dtc' else 'feeders'} under {scope}, {who} "
+            f"{'has' if len(top) == 1 else 'have'} the {word} {label}: **{n_(best)}**.")
+
+
+ATTR_WORDS = re.compile(r"\b(rusted|rust|damaged|broken|bend|bent|leaning|tilt\w*|good|bad|poor|condition|height|tall|metres?|meters?|"
+                        r"structure|material|average|avg|mean|sum|maximum|minimum|oldest|newest|installed|installation|year|capacity|kva|"
+                        r"phase|make|manufacturer|rsj|psc|rail|steel|cement|earth\w*|stay|guarding|cross[- ]?arm|insulator|street ?light)\b")
+_NIN = re.compile(r"(?<![\w/])([A-Za-z0-9-]+(?:/[A-Za-z0-9-]+){3,})(?![\w/])")
+_POLE_NO = re.compile(r"\bpole\s*(?:number|no\.?|num|#)\s*[:=]?\s*([A-Za-z0-9/-]+)", re.I)
+
+
+def _pole_ident(message: str):
+    m = _NIN.search(message)
+    if m:
+        return m.group(1)
+    m = _POLE_NO.search(message)
+    return m.group(1) if m else None
+
+
+def _pole_answer(ident: str, session: dict, out: dict):
+    rows = hierarchy.pole_detail(ident)
+    if not rows:
+        return f"No live pole with NIN or pole number **{ident}** exists in the database."
+    if len(rows) > 1:
+        out["table"] = _tbl(["NIN", "pole no", "kind", "substation", "feeder", "DTC"], [[r["nin"], r["pole_no"], r["kind"], r["substation"], r["feeder"], r["dtc"]] for r in rows])
+        return f"**{len(rows)}** poles match **{ident}**. Give the full NIN to pick one."
+    p = rows[0]
+    ctx = session["ctx"]
+    if p["substation_id"]:
+        ctx["substation"] = {"id": p["substation_id"], "name": p["substation"]}
+    if p["feeder_id"]:
+        ctx["feeder"] = {"id": p["feeder_id"], "name": p["feeder"]}
+    if p["dtc_id"]:
+        ctx["dtc"] = {"id": p["dtc_id"], "name": p["dtc"]}
+    place = " → ".join(x for x in [p["substation"], p["feeder"] and f"feeder {p['feeder']}",
+                                   p["dtc"] and f"DTC {p['dtc']} ({p['dtc_code']})"] if x) or "not linked to a substation, feeder or DTC"
+    nb = p["neighbours"]
+    out["table"] = _tbl(["connected to (NIN)", "asset type", "pole kind", "connection"],
+                        [[x["nin"], x["type"], x["kind"] or "–", x["connection_type"]] for x in nb])
+    if p["substation_id"]:
+        res = _map_payload(p["substation_id"], None if p["dtc_id"] else p["feeder_id"], p["dtc_id"], session)
+        if res:
+            out["map"] = {**res[0], "focus_asset_id": p["asset_id"]}
+    loc = f"{p['latitude']}, {p['longitude']}" if p["latitude"] is not None else "not recorded"
+    return (f"**{p['kind']} pole {p['nin']}**" + (f" (painted no. {p['pole_no']})" if p["pole_no"] else "") +
+            f"\nPosition in the network: {place}"
+            f"\nType: {p['pole_type'] or '–'} · structure: {p['pole_structure'] or '–'} · height: {p['pole_height'] or '–'} m · condition: {p['pole_condition'] or '–'} · voltage: {p['voltage_level'] or '–'}"
+            f"\nLocation (lat, lon): {loc}"
+            f"\nLive connections: **{len(nb)}**" + ("" if nb else " (no connection record — connection unknown)") +
+            (("\nFeeds DTC: " + ", ".join(f"**{x['name']}** ({x['code']})" for x in p["feeds_dtcs"])) if p["feeds_dtcs"] else ""))
+
+
+def _hierarchy_answer(sid: int, session: dict, out: dict):
+    h = hierarchy.substation_hierarchy(sid)
+    i, tt = h["substation"], h["totals"]
+    path = " → ".join(x for x in [i["region"], i["zone"], i["circle"], i["division"], i["sub_division"], i["bu"] and f"BU {i['bu']}"] if x)
+    lines = [f"**Hierarchy of {i['name']}** (Substation → Feeder → HT pole → DTC → LT pole)",
+             f"Org path: {path or 'not recorded'}",
+             f"Totals: **{tt['feeders']}** feeders · **{n_(tt['ht_poles'])}** HT poles ({n_(tt['ht_poles_feeding_dtcs'])} feed a DTC) · "
+             f"**{n_(tt['dtcs'])}** DTCs ({n_(tt['dtcs_linked_to_ht_pole'])} linked to an HT pole) · **{n_(tt['lt_poles_on_dtcs'])}** LT poles on DTCs"
+             + (f" · {n_(tt['lt_poles_without_dtc'])} LT poles with no DTC recorded" if tt["lt_poles_without_dtc"] else "") +
+             f" · {n_(tt['poles_total'])} poles in all.", ""]
+    for f in h["feeders"]:
+        lines.append(f"• Feeder **{f['name']}** — {n_(f['ht_poles'])} HT poles → {f['dtc_count']} DTCs ({f['dtcs_linked_to_ht_pole']} fed by a recorded HT pole) → {n_(f['lt_poles_on_dtcs'])} LT poles")
+    if h["dtcs_without_feeder"]:
+        lines.append(f"• {len(h['dtcs_without_feeder'])} DTCs have no feeder recorded.")
+    lines.append("\nHT pole → DTC links come only from recorded connections; a DTC with no such record is reported as not linked.")
+    out["table"] = _tbl(["feeder", "code", "HT poles", "HT poles feeding DTCs", "DTCs", "DTCs linked to HT pole", "LT poles on DTCs", "LT poles without DTC", "total poles"],
+                        [[f["name"], f["code"], f["ht_poles"], f["ht_poles_feeding_dtcs"], f["dtc_count"], f["dtcs_linked_to_ht_pole"],
+                          f["lt_poles_on_dtcs"], f["lt_poles_without_dtc"], f["poles_total"]] for f in h["feeders"]] +
+                        [["TOTAL", "", tt["ht_poles"], tt["ht_poles_feeding_dtcs"], tt["dtcs"], tt["dtcs_linked_to_ht_pole"],
+                          tt["lt_poles_on_dtcs"], tt["lt_poles_without_dtc"], tt["poles_total"]]])
+    out["diagram"] = {"substation_id": sid, "name": i["name"]}
+    out["hierarchy"] = {"substation_id": sid, "name": i["name"]}
+    res = _map_payload(sid, None, None, session)
+    if res:
+        out["map"] = res[0]
+    return "\n".join(lines)
+
+
+def _ctx_text(session):
+    c = session["ctx"]
+    tbl = {"substation": "sub_stations", "feeder": "feeders", "dtc": "distribution_transformer_master"}
+    parts = [f"{k} '{c[k]['name']}' -> {tbl[k]}.id = {c[k]['id']}" for k in ("substation", "feeder", "dtc") if c.get(k)]
+    return "; ".join(parts)
+
+
+def local_sql_answer(message: str, session: dict, out: dict, strict: bool = False):
+    """Local model writes SQL -> sqlguard -> read-only execution -> answer built from the rows (one retry on error).
+    strict=True: return None instead of an apology so the caller can fall back to the rule engine."""
+    ctx = _ctx_text(session)
+    sql = local_llm.generate_sql(message, ctx)
+    if not sql and strict:
+        return None
+    if not sql:
+        return ("That question can't be answered from the network database (or I couldn't map it to its tables). "
+                "Ask about substations, feeders, HT/LT poles, DTCs, connections, counts or locations.")
+    r = run_user_sql(sql)
+    if "error" in r:
+        sql2 = local_llm.generate_sql(message, ctx, previous_sql=sql, error=r["error"])
+        r = run_user_sql(sql2) if sql2 else r
+    if "error" in r and strict:
+        return None
+    if "error" in r:
+        return f"I couldn't build a valid query for that question ({r['error'][:160]}). Please rephrase it or name the substation / feeder / DTC."
+    out["generic_sql"] = r["sql"]
+    cols, rows = r["columns"], r["rows"]
+    if not rows:
+        return "The query ran on the database and returned **no matching records**, so there is no data for that question."
+    out["table"] = _tbl(cols, rows, r["truncated"])
+    if len(rows) == 1 and len(cols) == 1:
+        return f"**{cols[0].replace('_', ' ')}: {n_(rows[0][0]) if isinstance(rows[0][0], int) and not isinstance(rows[0][0], bool) else rows[0][0]}**\n(computed by a query on the live database — see the SQL below)"
+    if len(rows) == 1:
+        return "Result from the live database:\n" + "\n".join(f"• **{c.replace('_', ' ')}:** {v if v is not None else '–'}" for c, v in zip(cols, rows[0]))
+    return (f"The database returned **{n_(len(rows))}** rows" + (" (capped at the row limit)" if r["truncated"] else "") +
+            " — see the table. The query was generated by the local model and validated as read-only before it ran.")
+
+
 def _conn_note(d, lang):
     from collections import Counter
     if not d["poles"]:
@@ -599,10 +819,17 @@ def _nl2sql(message: str):
     if "e" not in _NL:
         _NL["e"] = NL2SQL(db.engine())
     try:
-        return _NL["e"].answer(message)
+        r = _NL["e"].answer(message)
     except Exception as e:
         log.warning("nl2sql failed: %s", e)
         return None
+    if r and r.get("sql"):
+        try:                       # same guard as every other free-form query: no sensitive tables
+            sqlguard.validate(r["sql"], set(schema_ctx.all_tables()))
+        except sqlguard.SQLRejected as e:
+            log.warning("nl2sql result discarded: %s", e)
+            return None
+    return r
 
 
 # ------------------------------------------------------------------------- entrypoint
@@ -654,6 +881,25 @@ def answer(message: str, session_id: str | None = None):
         except Exception as e:
             log.exception("rule engine error")
             text = f"I hit a database error while answering: {str(getattr(e, 'orig', e)).splitlines()[0][:200]}"
+    if text is None and config.LLM_PROVIDER == "ollama" and local_llm.available():
+        prefer = out.pop("prefer_llm", False)
+        try:
+            text = local_sql_answer(message, session, out, strict=prefer)
+            mode = f"local LLM ({config.OLLAMA_MODEL}) → SQL"
+        except Exception as e:
+            log.warning("local LLM failed: %s: %s", type(e).__name__, str(e)[:200])
+            text = None if prefer else ("The local language model did not respond in time, and the rule engine has no matching question type. "
+                                        "Try naming a substation, feeder, DTC or pole, e.g. \"HT poles of 11KV CHETNA feeder\".")
+        if text is None and prefer:            # model could not do it: answer what the rule engine can, without the attribute filter
+            session["_rules_only"] = True
+            try:
+                out.clear(); db.start_trace()
+                text = rule_answer(message, lang, session, out)
+                mode = "rules"
+                if text:
+                    text += "\n\n_Note: the condition/attribute in your question could not be applied automatically; the figures above are unfiltered._"
+            finally:
+                session.pop("_rules_only", None)
     if text is None:
         from nl2sql import SUGGESTIONS
         text = SUGGESTIONS + "\n• Show the complete diagram of substation 33KV PANNALALNAGAR\n• Identify orphan poles in 33KV PANNALALNAGAR"
@@ -669,5 +915,5 @@ def answer(message: str, session_id: str | None = None):
     session["history"] += [{"role": "user", "content": message}, {"role": "assistant", "content": text}]
     session["history"] = session["history"][-12:]
     return {"session_id": sid, "language": lang, "mode": mode, "answer": text, "table": out.get("table"),
-            "diagram": out.get("diagram"), "map": out.get("map"), "sql": seen[-6:], "tables": _tables_of(seen[-6:]),
+            "diagram": out.get("diagram"), "map": out.get("map"), "hierarchy": out.get("hierarchy"), "sql": seen[-6:], "tables": _tables_of(seen[-6:]),
             "context": {k: v for k, v in session["ctx"].items() if k in ("substation", "feeder", "dtc")}}

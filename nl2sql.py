@@ -30,8 +30,7 @@ ENTITIES = {
     "switches": ("switch", "switch", "switches", ["switch", "switches"]),
     "circuit_breakers": ("circuit_breaker", "circuit breaker", "circuit breakers", ["circuit breaker", "circuit breakers", "breaker", "breakers"]),
     "meters": ("meter", "meter", "meters", ["meter", "meters"]),
-    "users": ("auth_user", "user", "users", ["user", "users"]),
-    "notifications": ("notifications", "notification", "notifications", ["notification", "notifications"]),
+    # user accounts and notifications are deliberately not queryable (credentials / personal data)
 }
 
 # organisational hierarchy: key -> (table, plural, trigger words)
@@ -342,7 +341,6 @@ class NL2SQL:
         m2 = re.search(r"([a-z0-9_]+)[- ]wise", q)
         if m2:
             by_phrase = (by_phrase or []) + [m2.group(1)]
-        m3 = re.search(r"\b([a-z]+) types?\b|\btypes? of\b", q)
         type_word = bool(re.search(r"\btypes?\b", q))
 
         if not grp_col:

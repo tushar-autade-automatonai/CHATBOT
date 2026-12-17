@@ -19,6 +19,12 @@ export const api = {
   dtc: (id, kind, page = 1, size = 100) => req(`/api/network/dtc/${id}?page=${page}&page_size=${size}${kind ? `&kind=${encodeURIComponent(kind)}` : ''}`),
   trace: (id) => req(`/api/network/dtc/${id}/trace`),
   feederPoles: (id, page = 1, size = 100) => req(`/api/network/feeder/${id}/poles?page=${page}&page_size=${size}`),
+  subPoints: () => req('/api/map/substations'),
+  hierarchy: (id) => req(`/api/hierarchy/substation/${id}`),
+  htPoles: (fid, page = 1, size = 1000) => req(`/api/hierarchy/feeder/${fid}/ht-poles?page=${page}&page_size=${size}`),
+  ltPoles: (did, page = 1, size = 1000) => req(`/api/hierarchy/dtc/${did}/lt-poles?page=${page}&page_size=${size}`),
+  search: (q) => req(`/api/search?q=${encodeURIComponent(q)}`),
+  pole: (q) => req(`/api/pole?q=${encodeURIComponent(q)}`),
   chat: (message, session_id) =>
     req('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message, session_id }) }),
 }

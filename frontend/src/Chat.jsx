@@ -8,7 +8,11 @@ const render = (t) =>
     .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\n/g, '<br>')
 
 const CHIPS = [
-  'Show total feeder, DTC and pole counts for Pannalalnagar substation',
+  'Show the complete hierarchy of Pannalalnagar substation',
+  'HT poles of 11KV CHETNA feeder',
+  'Which HT pole feeds MANTRI DP DTC?',
+  'Which DTC under 11KV CHETNA has the most LT poles?',
+  'Count rusted poles under 11KV CHETNA feeder',
   'Show all feeders under Pannalalnagar substation',
   'How many HT and LT poles are connected to Vishwarup Hall DTC?',
   'Identify orphan poles in Pannalalnagar substation',
@@ -36,7 +40,7 @@ function DataTable({ t }) {
   )
 }
 
-function Bubble({ m, onDiagram, onMap }) {
+function Bubble({ m, onDiagram, onMap, onHierarchy }) {
   const [sql, setSql] = useState(false)
   if (m.role === 'user') return <div className="msg user"><div className="bubble">{m.text}</div></div>
   return (
@@ -46,7 +50,8 @@ function Bubble({ m, onDiagram, onMap }) {
         <DataTable t={m.table} />
         {m.diagram && <button className="btn" onClick={() => onDiagram(m.diagram)}>🕸️ Open interactive diagram</button>}
         {m.map && <ChatMap req={m.map} />}
-        {m.map && <button className="btn" onClick={() => onMap(m.map)}>🗺️ Open full-size map</button>}
+        {m.map && <button className="btn" onClick={() => onMap(m.map)}>🗺️ Open in GIS map</button>}
+        {m.hierarchy && <button className="btn" style={{ marginLeft: 8 }} onClick={() => onHierarchy(m.hierarchy)}>🌳 Open hierarchy tables</button>}
         {m.sql?.length > 0 && (
           <div className="sqlbox">
             <a onClick={() => setSql(!sql)}>{sql ? '▾' : '▸'} SQL & tables used</a>
@@ -62,7 +67,7 @@ function Bubble({ m, onDiagram, onMap }) {
   )
 }
 
-export default function Chat({ onDiagram, onMap }) {
+export default function Chat({ onDiagram, onMap, onHierarchy }) {
   const [msgs, setMsgs] = useState([{ role: 'bot', text: 'Ask me about substations, feeders, DTCs, poles and their connections — in English or मराठी.\nTry **"Show the complete diagram of Pannalalnagar substation"**.' }])
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
@@ -78,8 +83,8 @@ export default function Chat({ onDiagram, onMap }) {
     try {
       const r = await api.chat(q, sid)
       setSid(r.session_id)
-      setMsgs((m) => [...m, { role: 'bot', text: r.answer, table: r.table, diagram: r.diagram, map: r.map, sql: r.sql, tables: r.tables, mode: r.mode }])
-      if (r.diagram) onDiagram(r.diagram)
+      setMsgs((m) => [...m, { role: 'bot', text: r.answer, table: r.table, diagram: r.diagram, map: r.map, hierarchy: r.hierarchy, sql: r.sql, tables: r.tables, mode: r.mode }])
+      if (r.diagram && !r.map) onDiagram(r.diagram)
     } catch (e) {
       setMsgs((m) => [...m, { role: 'bot', text: `Sorry — ${e.message}` }])
     } finally { setBusy(false) }
@@ -88,7 +93,7 @@ export default function Chat({ onDiagram, onMap }) {
   return (
     <div className="panel chat">
       <div className="chat-scroll">
-        {msgs.map((m, i) => <Bubble key={i} m={m} onDiagram={onDiagram} onMap={onMap} />)}
+        {msgs.map((m, i) => <Bubble key={i} m={m} onDiagram={onDiagram} onMap={onMap} onHierarchy={onHierarchy} />)}
         {busy && <div className="msg bot"><div className="bubble typing"><span /><span /><span /></div></div>}
         <div ref={end} />
       </div>
