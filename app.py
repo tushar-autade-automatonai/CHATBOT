@@ -1,402 +1,224 @@
 """
-MSEDCL Chatbot Backend - Flask API
-Main application file for handling database queries and AI-powered responses
+Chat + map web app on top of nl2sql.py (keep both files in the same folder).
+
+    export DATABASE_URL='postgresql://USER:PASSWORD@localhost:5432/DBNAME'
+    python app.py            # then open http://127.0.0.1:5000
 """
+import os
+import re
+import threading
 
 from flask import Flask, request, jsonify
-from flask_cors import CORS
-import logging
-from datetime import datetime
-from sqlalchemy import create_engine, text, inspect
-from sqlalchemy.orm import sessionmaker
-from dotenv import load_dotenv
-import os
-import json
+from sqlalchemy import create_engine
+
 from nl2sql import NL2SQL, SUGGESTIONS
 
-# Load environment variables
-load_dotenv()
+LAT_NAMES = ("latitude", "lat", "gps_latitude", "geo_lat")
+LNG_NAMES = ("longitude", "lng", "long", "lon", "gps_longitude", "geo_long")
+MAX_POINTS = 2000
 
-# Configure logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
 
-# Flask App Setup
+class MapNL2SQL(NL2SQL):
+    """Remembers the FROM/WHERE of each query so the map shows the same records."""
+
+    def __init__(self, engine):
+        super().__init__(engine)
+        self.last = None
+
+    def _run(self, sql, params=None):
+        flat = " ".join(sql.split())
+        m = re.search(r" FROM (\w+) t\b(.*?)(?= GROUP BY | ORDER BY |$)", flat)
+        if m:
+            self.last = (m.group(1), m.group(2), dict(params or {}))
+        return super()._run(sql, params)
+
+    def coord_exprs(self, table, alias):
+        """(lat_sql, lng_sql) for a table, or None if it has no coordinates."""
+        cols = {c.lower(): c for c in self.columns(table)}
+        lat = next((cols[n] for n in LAT_NAMES if n in cols), None)
+        lng = next((cols[n] for n in LNG_NAMES if n in cols), None)
+        if lat and lng:
+            def num(c):
+                v = f'{alias}."{c}"::text'
+                return f"(CASE WHEN {v} ~ '^\\s*-?[0-9]+(\\.[0-9]+)?\\s*$' THEN {v}::float END)"
+            return num(lat), num(lng)
+        geo = super()._run(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name = :t AND udt_name IN ('geometry','geography') LIMIT 1",
+            {"t": table})
+        if geo:
+            g = f'ST_Centroid({alias}."{geo[0][0]}"::geometry)'
+            return f"ST_Y({g})", f"ST_X({g})"
+        return None
+
+    def map_points(self):
+        if not self.last:
+            return [], "No map for this answer."
+        table, rest, params = self.last
+        pos = self.coord_exprs(table, "t")
+        if not pos and "site_id" in self.columns(table):
+            pos = self.coord_exprs("sites", "msite")
+            if pos:
+                join = " LEFT JOIN sites msite ON msite.id = t.site_id"
+                head, sep, tail = rest.partition(" WHERE ")
+                rest = head + join + sep + tail
+        if not pos:
+            return [], f"No location columns found for table '{table}'."
+        name = next((c for c in ("name", "display_name", "dtc_name", "nin", "code")
+                     if c in self.columns(table)), "id")
+        sql = (f'SELECT {pos[0]} AS lat, {pos[1]} AS lng, t."{name}" '
+               f"FROM {table} t{rest}")
+        sql = f"SELECT * FROM ({sql}) p WHERE lat BETWEEN -90 AND 90 AND lng BETWEEN -180 AND 180 " \
+              f"AND NOT (lat = 0 AND lng = 0) LIMIT {MAX_POINTS}"
+        rows = super()._run(sql, params)
+        points = [[float(r[0]), float(r[1]), str(r[2] or "(unnamed)")] for r in rows]
+        if not points:
+            return [], "The matching records have no coordinates saved."
+        note = f"{len(points):,} locations on the map"
+        if len(points) == MAX_POINTS:
+            note += " (limit reached, narrow your question to see the rest)"
+        return points, note
+
+
+    def records(self, limit=100):
+        """Rows behind the last answer, without ids, geometry or secrets."""
+        if not self.last:
+            return [], []
+        table, rest, params = self.last
+        hide = ("password", "token", "secret", "otp", "geom")
+        cols = [c for c in self.columns(table)
+                if c != "id" and not c.endswith("_id") and not any(h in c.lower() for h in hide)][:12]
+        if not cols:
+            return [], []
+        sel = ", ".join(f't."{c}"' for c in cols)
+        rows = super()._run(f"SELECT {sel} FROM {table} t{rest} LIMIT {limit}", params)
+        return cols, [["" if v is None else str(v) for v in r] for r in rows]
+
+
 app = Flask(__name__)
-CORS(app)
-
-# Database Configuration
-DB_HOST = os.getenv('DB_HOST', 'localhost')
-DB_PORT = os.getenv('DB_PORT', '5432')
-DB_NAME = os.getenv('DB_NAME', 'msedcl_poles')
-DB_USER = os.getenv('DB_USER', 'postgres')
-DB_PASSWORD = os.getenv('DB_PASSWORD', 'password')
-
-DATABASE_URL = f"postgresql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
-
-try:
-    engine = create_engine(DATABASE_URL)
-    SessionLocal = sessionmaker(bind=engine)
-    logger.info("Database connection successful!")
-except Exception as e:
-    logger.error(f"Database connection failed: {e}")
-    engine = None
-
-nl_engine = NL2SQL(engine) if engine else None
-
-# ==================== API ENDPOINTS ====================
-
-@app.route('/api/health', methods=['GET'])
-def health_check():
-    """Health check endpoint"""
-    return jsonify({
-        'status': 'healthy',
-        'timestamp': datetime.now().isoformat(),
-        'database': 'connected' if engine else 'disconnected'
-    })
+bot = MapNL2SQL(create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True))
+lock = threading.Lock()
 
 
-@app.route('/api/chat', methods=['POST'])
-def chat():
-    """Main chatbot endpoint"""
-    try:
-        data = request.json
-        user_message = data.get('message', '').strip()
-        
-        if not user_message:
-            return jsonify({'error': 'Empty message'}), 400
-        
-        # Process user query
-        sql = None
-        response = None
-        if nl_engine and user_message.lower().strip(' ?!.') not in ('help', 'hi', 'hello'):
+@app.post("/ask")
+def ask():
+    q = (request.get_json(silent=True) or {}).get("question", "").strip()
+    if not q:
+        return jsonify(text="Type a question first.", points=[])
+    with lock:
+        bot.last = None
+        try:
+            res = bot.answer(q)
+        except Exception as e:
+            app.logger.exception("query failed")
+            return jsonify(text=f"The query failed: {type(e).__name__}. See the terminal for details.", points=[])
+        if res is None:
+            return jsonify(text=SUGGESTIONS, points=[])
+        cols, rows, points, note = [], [], [], ""
+        if res.get("sql"):
             try:
-                result = nl_engine.answer(user_message)
-            except Exception as e:
-                logger.error(f"NL2SQL error: {e}")
-                result = None
-            if result:
-                response, sql = result['text'], result['sql']
-            elif any(w in user_message.lower() for w in ('status', 'health')):
-                response = process_query(user_message)
-            else:
-                response = SUGGESTIONS
-        if response is None:
-            response = process_query(user_message)
-        
-        return jsonify({
-            'success': True,
-            'message': user_message,
-            'response': response,
-            'sql': sql,
-            'timestamp': datetime.now().isoformat()
-        })
-    
-    except Exception as e:
-        logger.error(f"Chat error: {e}")
-        return jsonify({'error': str(e)}), 500
+                cols, rows = bot.records()
+            except Exception:
+                app.logger.exception("records query failed")
+            try:
+                points, note = bot.map_points()
+            except Exception:
+                app.logger.exception("map query failed")
+                note = "Map could not load. See the terminal for details."
+    return jsonify(text=res["text"], sql=res.get("sql"), columns=cols, rows=rows, points=points, note=note)
 
 
-@app.route('/api/assets', methods=['GET'])
-def get_assets():
-    """Get assets from database"""
-    try:
-        if not engine:
-            return jsonify({'error': 'Database not connected'}), 500
-        
-        with engine.connect() as connection:
-            query = text("SELECT id, nin, asset_type, asset_type_code, latitude, longitude FROM assets LIMIT 50")
-            result = connection.execute(query)
-            columns = list(result.keys())
-            rows = [dict(zip(columns, row)) for row in result.fetchall()]
-            
-            return jsonify({
-                'total': len(rows),
-                'assets': rows
-            })
-    
-    except Exception as e:
-        logger.error(f"Assets error: {e}")
-        return jsonify({'error': str(e)}), 500
+PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MSEDCL asset assistant</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:flex;flex-direction:column;font:15px/1.5 system-ui,sans-serif;background:#eef2f5;color:#14222e}
+header{display:flex;justify-content:space-between;align-items:center;padding:12px 20px;background:#0f3452;color:#fff;border-bottom:4px solid #f2b705}
+header h1{margin:0;font-size:19px}
+main{flex:1;display:flex;min-height:0}
+#side{width:460px;display:flex;flex-direction:column;background:#fff;border-right:1px solid #cfd8df}
+#log{flex:1;overflow:auto;padding:16px}
+.msg{padding:12px 14px;border-radius:10px;margin-bottom:12px;background:#f0f4f7;white-space:pre-wrap;overflow-wrap:anywhere}
+.me{background:#0f3452;color:#fff;margin-left:70px}
+.row{display:grid;grid-template-columns:1fr auto;gap:2px 12px;padding:6px 0;border-bottom:1px solid #d8e0e6}
+.bar{grid-column:1/-1;height:5px;background:#f2b705;border-radius:3px}
+small,details{display:block;margin-top:8px;color:#526474;white-space:normal}
+#chips{display:flex;flex-wrap:wrap;gap:6px;padding:0 16px}
+button{border:0;border-radius:8px;background:#f2b705;color:#14222e;padding:10px 18px;font:inherit;font-weight:600;cursor:pointer}
+#chips button,header button{font-size:13px;font-weight:400;padding:5px 10px;background:#e3eaf0}
+form{display:flex;gap:8px;padding:12px 16px}
+input{flex:1;min-width:0;padding:11px;border:1px solid #93a4b3;border-radius:8px;font:inherit}
+#right{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0}
+#map{height:60%;display:none}
+#data{flex:1;overflow:auto;padding:16px;min-width:0}
+table{border-collapse:collapse;background:#fff;width:100%;font-size:13px}
+th,td{border:1px solid #d8e0e6;padding:6px 10px;text-align:left;white-space:nowrap}
+th{position:sticky;top:-16px;background:#0f3452;color:#fff}
+@media(max-width:800px){main{flex-direction:column}#side{width:100%;height:60%}}
+</style></head><body>
+<header><h1>MSEDCL asset assistant</h1><button id="clear">Clear chat</button></header>
+<main><div id="side"><div id="log"></div><div id="chips"></div>
+<form id="f"><input id="q" placeholder="Ask about poles, substations, feeders..." autocomplete="off"><button>Ask</button></form></div>
+<div id="right"><div id="map"></div><div id="data">Matching records appear here.</div></div></main>
+<script>
+const $ = id => document.getElementById(id), log = $('log');
+const esc = s => String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const bold = s => esc(s).replace(/\*\*(.+?)\*\*/g,'<b>$1</b>');
+let map, layer;
+function draw(points){
+  $('map').style.display = points.length ? 'block' : 'none';
+  if(!points.length) return;
+  if(!map){
+    map=L.map('map',{preferCanvas:true});
+    const street=L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'&copy; OpenStreetMap contributors'}).addTo(map);
+    const satellite=L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{attribution:'Imagery &copy; Esri'});
+    L.control.layers({'Street':street,'Satellite':satellite}).addTo(map);
+    L.control.scale({imperial:false}).addTo(map);
+    layer=L.featureGroup().addTo(map);
+  }
+  map.invalidateSize(); layer.clearLayers();
+  points.forEach(p=>L.circleMarker([p[0],p[1]],{radius:5,color:'#0f3452',fillColor:'#f2b705',fillOpacity:.9,weight:1}).bindPopup(esc(p[2])).addTo(layer));
+  map.fitBounds(layer.getBounds(),{maxZoom:16,padding:[20,20]});
+}
+function add(html,cls){const d=document.createElement('div');d.className='msg '+(cls||'');d.innerHTML=html;log.appendChild(d);log.scrollTop=log.scrollHeight;return d}
+function format(text){
+  const lines = text.split('\n').filter(l=>l.trim());
+  const pick = l => l.match(/^• \*\*(.+?):\*\* ([\d,.]+)$/);
+  const max = Math.max(1,...lines.map(pick).filter(Boolean).map(m=>+m[2].replace(/,/g,'')));
+  return lines.map(l=>{const m=pick(l);
+    return m ? `<div class="row"><span>${esc(m[1])}</span><b>${m[2]}</b><div class="bar" style="width:${100*m[2].replace(/,/g,'')/max}%"></div></div>`
+             : `<div>${bold(l)}</div>`}).join('');
+}
+async function ask(q){
+  add(esc(q),'me'); const box=add('Searching...');
+  try{
+    const r=await (await fetch('/ask',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:q})})).json();
+    box.style.whiteSpace='normal';
+    box.innerHTML=format(r.text)+(r.sql?'<details><summary>Show SQL</summary>'+esc(r.sql)+'</details>':'');
+    draw(r.points||[]);
+    if(r.note) box.innerHTML+='<small>'+esc(r.note)+'</small>';
+    const rows=r.rows||[];
+    $('data').innerHTML=rows.length ? `<p>Showing ${rows.length} matching records (up to 100)</p><table><tr>${r.columns.map(c=>'<th>'+esc(c.replace(/_/g,' '))+'</th>').join('')}</tr>${rows.map(x=>'<tr>'+x.map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')}</table>` : 'No records to list for this answer.';
+  }catch(e){box.textContent='Could not reach the server. Check that app.py is still running.'}
+  log.scrollTop=log.scrollHeight;
+}
+['How many poles are there?','Show substations by circle','Which circle has the most poles?','Pole types distribution','List feeders'].forEach(t=>{
+  const b=document.createElement('button');b.textContent=t;b.onclick=()=>ask(t);$('chips').appendChild(b)});
+$('f').onsubmit=e=>{e.preventDefault();const q=$('q').value.trim();if(q){$('q').value='';ask(q)}};
+const hello=()=>add('Type a question or pick one below. Matching records appear beside the chat.');
+$('clear').onclick=()=>{log.innerHTML='';$('data').textContent='Matching records appear here.';draw([]);hello()};
+hello();
+</script></body></html>"""
 
 
-@app.route('/api/stats', methods=['GET'])
-def get_stats():
-    """Get database statistics"""
-    try:
-        if not engine:
-            return jsonify({'error': 'Database not connected'}), 500
-        
-        with engine.connect() as connection:
-            stats = {}
-            
-            tables_to_count = ['assets', 'sites', 'pole_asset', 'asset_connections', 'distribution_transformer_master', 'sub_stations']
-            
-            for table in tables_to_count:
-                try:
-                    query = text(f"SELECT COUNT(*) as count FROM {table}")
-                    result = connection.execute(query)
-                    count = result.fetchone()[0]
-                    stats[table] = count
-                except Exception:
-                    connection.rollback()
-                    stats[table] = 0
-            
-            return jsonify({
-                'success': True,
-                'stats': stats,
-                'timestamp': datetime.now().isoformat()
-            })
-    
-    except Exception as e:
-        logger.error(f"Stats error: {e}")
-        return jsonify({'error': str(e)}), 500
+@app.get("/")
+def home():
+    return PAGE
 
 
-@app.route('/api/search', methods=['POST'])
-def search():
-    """Search across database"""
-    try:
-        data = request.json
-        search_term = data.get('term', '').strip()
-        
-        if not search_term or len(search_term) < 2:
-            return jsonify({'error': 'Search term too short'}), 400
-        
-        if not engine:
-            return jsonify({'error': 'Database not connected'}), 500
-        
-        with engine.connect() as connection:
-            # Search in assets
-            query = text("""
-                SELECT id, nin, asset_type, asset_type_code 
-                FROM assets 
-                WHERE nin ILIKE :term OR asset_type_code ILIKE :term
-                LIMIT 20
-            """)
-            results = connection.execute(query, {'term': f'%{search_term}%'})
-            columns = list(results.keys())
-            rows = [dict(zip(columns, row)) for row in results.fetchall()]
-            
-            return jsonify({
-                'success': True,
-                'results': rows,
-                'count': len(rows)
-            })
-    
-    except Exception as e:
-        logger.error(f"Search error: {e}")
-        return jsonify({'error': str(e)}), 500
-
-
-# ==================== QUERY PROCESSING ====================
-
-def process_query(user_message):
-    """
-    Process user query and generate response
-    Uses keyword matching to formulate appropriate SQL queries
-    """
-    
-    message_lower = user_message.lower()
-    
-    # Intent recognition
-    if any(word in message_lower for word in ['total', 'count', 'how many']):
-        return handle_count_query(user_message)
-    
-    elif any(word in message_lower for word in ['asset', 'pole', 'transformer', 'substation']):
-        return handle_asset_query(user_message)
-    
-    elif any(word in message_lower for word in ['location', 'coordinate', 'latitude', 'longitude']):
-        return handle_location_query(user_message)
-    
-    elif any(word in message_lower for word in ['connection', 'connected']):
-        return handle_connection_query(user_message)
-    
-    elif any(word in message_lower for word in ['status', 'condition', 'health']):
-        return handle_status_query(user_message)
-    
-    elif any(word in message_lower for word in ['help', 'info', 'about', 'what']):
-        return handle_help_query(user_message)
-    
-    else:
-        return get_general_response(user_message)
-
-
-def handle_count_query(message):
-    """Handle count queries"""
-    try:
-        if not engine:
-            return "Database connection unavailable"
-        
-        with engine.connect() as connection:
-            # Count assets
-            query = text("SELECT COUNT(*) as count FROM assets")
-            result = connection.execute(query)
-            asset_count = result.fetchone()[0]
-            
-            # Count sites
-            query = text("SELECT COUNT(*) as count FROM sites")
-            result = connection.execute(query)
-            site_count = result.fetchone()[0]
-            
-            return f"""
-📊 **MSEDCL Database Statistics:**
-
-• **Total Assets:** {asset_count:,}
-• **Total Sites:** {site_count:,}
-
-The system contains comprehensive data about electrical infrastructure including poles, transformers, substations, and connections across the MSEDCL network.
-            """
-    except Exception as e:
-        logger.error(f"Count query error: {e}")
-        return f"Error retrieving statistics: {str(e)}"
-
-
-def handle_asset_query(message):
-    """Handle asset-related queries"""
-    try:
-        if not engine:
-            return "Database connection unavailable"
-        
-        with engine.connect() as connection:
-            # Get asset types distribution
-            query = text("""
-                SELECT asset_type_code, COUNT(*) as count 
-                FROM assets 
-                WHERE asset_type_code IS NOT NULL
-                GROUP BY asset_type_code 
-                LIMIT 10
-            """)
-            result = connection.execute(query)
-            
-            response = "📦 **Asset Types Distribution:**\n\n"
-            for row in result:
-                asset_type = row[0]
-                count = row[1]
-                response += f"• **{asset_type}:** {count:,} units\n"
-            
-            return response if response != "📦 **Asset Types Distribution:**\n\n" else "No asset data available"
-    
-    except Exception as e:
-        logger.error(f"Asset query error: {e}")
-        return f"Error retrieving asset data: {str(e)}"
-
-
-def handle_location_query(message):
-    """Handle location-based queries"""
-    return """
-📍 **Location Query Options:**
-
-You can ask about:
-- Asset locations by coordinate
-- Geographic distribution of infrastructure
-- Nearest assets to a location
-- Assets in a specific area
-
-Please provide specific location details or coordinates for more targeted results.
-    """
-
-
-def handle_connection_query(message):
-    """Handle connection-related queries"""
-    try:
-        if not engine:
-            return "Database connection unavailable"
-        
-        with engine.connect() as connection:
-            query = text("""
-                SELECT COUNT(*) as total_connections 
-                FROM asset_connections 
-                WHERE connection_status = 'ACTIVE'
-            """)
-            result = connection.execute(query)
-            active_connections = result.fetchone()[0]
-            
-            return f"""
-🔗 **Connection Information:**
-
-• **Active Connections:** {active_connections:,}
-• **Status:** System operational
-
-Connections represent the relationships between different assets in the electrical network.
-            """
-    
-    except Exception as e:
-        logger.error(f"Connection query error: {e}")
-        return "Unable to retrieve connection data"
-
-
-def handle_status_query(message):
-    """Handle status queries"""
-    return """
-✅ **System Status:**
-
-The MSEDCL Chatbot is operational and connected to the distribution network database.
-
-Available information:
-- Asset inventory and status
-- Network topology and connections
-- Infrastructure statistics
-- Location data
-
-Ask me specific questions about assets, connections, or network details!
-    """
-
-
-def handle_help_query(message):
-    """Handle help queries"""
-    return """
-🤖 **MSEDCL Chatbot - Help Guide**
-
-I can help you with:
-
-1. **Statistics**: "How many assets do we have?"
-2. **Assets**: "Show me asset types"
-3. **Connections**: "What are the active connections?"
-4. **Locations**: "Assets near coordinates..."
-5. **Status**: "System status"
-
-Ask me questions about the electrical distribution network, and I'll query the database for you!
-
-Example queries:
-- "Total count of poles"
-- "Asset distribution"
-- "Connection status"
-- "Search for transformer data"
-    """
-
-
-def get_general_response(message):
-    """Generate general response"""
-    return f"""
-👋 I received your message: "*{message}*"
-
-To better assist you, please ask about:
-- **Asset Information**: Poles, transformers, substations
-- **Network Status**: Connections, infrastructure
-- **Statistics**: Totals, distribution data
-- **Locations**: Geographic information
-
-Type "help" for more options!
-    """
-
-
-# ==================== ERROR HANDLERS ====================
-
-@app.errorhandler(404)
-def not_found(error):
-    return jsonify({'error': 'Endpoint not found'}), 404
-
-
-@app.errorhandler(500)
-def server_error(error):
-    return jsonify({'error': 'Internal server error'}), 500
-
-
-# ==================== MAIN ====================
-
-if __name__ == '__main__':
-    print("🚀 Starting MSEDCL Chatbot Backend...")
-    print(f"Database URL: {DATABASE_URL}")
-    print("API running on http://localhost:5000")
-    app.run(debug=True, host='0.0.0.0', port=5000)
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=5000)
