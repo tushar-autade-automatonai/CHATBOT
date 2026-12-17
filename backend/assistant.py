@@ -390,6 +390,11 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
 
     kind, ents, ambiguous = find_scope(text, ctx)
 
+    # underground cables: whole database, or the substation / feeder / DTC named in this message
+    if UG_WORDS.search(text) and not ambiguous:
+        own = ents[0] if ents and not ents[0].get("from_ctx") else None
+        return _underground_answer(kind if own else None, own, session, out)
+
     # org-scoped generic question ("substations in Jalna division") -> schema-aware counting engine
     if re.search(r"\b(division|circle|region|zone|sub[- ]?division)\b", text) and re.search(r"\b(in|under|of|by|per|each)\b", text):
         r = _nl2sql(message)
@@ -622,6 +627,52 @@ DOMAIN_WORDS = re.compile(r"\b(poles?|feeders?|dtcs?|transformers?|sub[- ]?stati
 RANK_WORDS = re.compile(r"\b(most|highest|maximum|max|top|largest|biggest|least|fewest|lowest|minimum|min|smallest)\b")
 
 
+UG_WORDS = re.compile(r"\b(underground|under[- ]ground|ug)\b|\bcables?\b")
+_UG_SCOPE = {"substation": "s.substation_id = :i", "dtc": "s.dtc_id = :i",
+             "feeder": "COALESCE(CASE WHEN m.is_delete = 0 THEN m.feeder_id END, s.feeder_id) = :i"}
+
+
+def _underground_answer(kind, ent, session, out):
+    """Underground connections = live asset_connections whose connection_type starts with 'Underground'."""
+    where, params = "TRUE", {}
+    if kind in _UG_SCOPE:
+        where, params = _UG_SCOPE[kind], {"i": ent["id"]}
+        session["ctx"][kind] = {"id": ent["id"], "name": ent["name"]}
+    rows = db.records(f"""
+        WITH ug AS (
+          SELECT c.id, c.connection_type, NULLIF(c.voltage_level, '') AS kv, c.cable_master_id,
+                 bool_and(a.latitude IS NOT NULL AND a.latitude <> 0) AS located
+          FROM asset_connections c
+          JOIN assets a ON a.id IN (c.from_asset_id, c.to_asset_id)
+          LEFT JOIN sites s ON s.id = a.site_id
+          LEFT JOIN distribution_transformer_master m ON m.id = s.dtc_id
+          WHERE {net.ACTIVE_CONN} AND c.connection_type ILIKE 'underground%'
+          GROUP BY c.id, c.connection_type, c.voltage_level, c.cable_master_id
+          HAVING bool_or({where}))
+        SELECT ug.connection_type, COALESCE(ug.kv || ' kV', cb.cable_type || ' cable', 'not recorded') AS level,
+               count(*) AS connections, count(cb.id) AS with_cable_record, round(sum(cb.section_length)::numeric, 1) AS cable_length_m,
+               count(*) FILTER (WHERE NOT ug.located) AS unlocated
+        FROM ug LEFT JOIN cable cb ON cb.id = ug.cable_master_id
+        GROUP BY 1, 2 ORDER BY 3 DESC""", params)
+    total = sum(r["connections"] for r in rows)
+    scope = f"{kind} **{ent['name']}**" if kind else "the whole database"
+    if not total:
+        return f"No underground connections are recorded for {scope} (asset_connections.connection_type 'Underground…')."
+    out["table"] = _tbl(["connection type", "voltage / cable", "connections", "with cable record", "cable length (m)"],
+                        [[r["connection_type"], r["level"], r["connections"], r["with_cable_record"], r["cable_length_m"]] for r in rows])
+    sub = _sub_of(kind, ent) if kind else None
+    if sub:
+        res = _map_payload(sub, ent["id"] if kind == "feeder" else None, ent["id"] if kind == "dtc" else None, session)
+        if res:
+            out["map"] = res[0]
+    lines = "\n".join(f"• {r['connection_type']} ({r['level']}): **{r['connections']}**" for r in rows)
+    unloc = sum(r["unlocated"] for r in rows)
+    lines += (f"\n\n{unloc} of them {"has" if unloc == 1 else "have"} an end with no coordinates in the database, so they cannot be drawn on the map." if unloc else "")
+    return (f"**{total}** underground connection(s) are recorded for {scope}:\n{lines}\n\n"
+            + ("They are drawn as dashed lines on the map (pink = HT, cyan = LT)." if sub else
+               "Open a substation on the GIS map to see them as dashed lines (pink = HT, cyan = LT)."))
+
+
 def _rank_answer(kind, ent, sid, text, kinds, out):
     """'Which DTC / feeder has the most (or fewest) LT poles / HT poles / DTCs / orphan poles?' answered from the hierarchy counts."""
     tree = net.substation_tree(sid)
@@ -750,25 +801,63 @@ def _ctx_text(session):
     return "; ".join(parts)
 
 
+BACK_REF = re.compile(r"\b(this|that|these|those|its|it|same|there|here|above|previous|selected|the (?:feeder|dtc|substation|sub ?station))\b", re.I)
+_ID_FILTER = re.compile(r"\b(feeder_id|sub_station_id|substation_id|dtc_id|(?:feeders|sub_stations|distribution_transformer_master|f|ss|m|d)\.id)\)?\s*=\s*(\d+)", re.I)
+_CAT_WORDS = re.compile(r"\b(ht|lt|high tension|low tension|category|categories|type|types|kind|kinds)\b", re.I)
+
+
+def _sql_problems(sql: str, message: str, ctx_ids: set):
+    """Checks the small local model gets wrong: invented ids and filters the question never asked for."""
+    for col, val in _ID_FILTER.findall(sql):
+        if int(val) not in ctx_ids:
+            return (f"The filter {col} = {val} uses an id that is not one of the known entities. "
+                    "Do not invent ids: filter by name with ILIKE, or use only the ids given as Known entities.")
+    if re.search(r"coalesce\(\s*\w+\.dtc_id", sql, re.I):
+        return ("COALESCE(s.dtc_id, ...) mixes a DTC id with a feeder id. A pole's feeder is COALESCE(m.feeder_id, s.feeder_id) "
+                "with LEFT JOIN distribution_transformer_master m ON m.id = s.dtc_id AND m.is_delete = 0.")
+    if "pole_category" in sql and not _CAT_WORDS.search(message):
+        return "The question does not ask about HT/LT pole categories: remove the pole_category filter."
+    return None
+
+
+def _filters_text(sql: str) -> str:
+    """The WHERE conditions of a generated query, shown to the user so the scope of the number is never hidden."""
+    try:
+        import sqlglot
+        tree = sqlglot.parse_one(sql, read="postgres")
+        conds = [w.this.sql(dialect="postgres") for w in tree.find_all(sqlglot.exp.Where)]
+    except Exception:
+        return ""
+    return ("\n_Filters applied: " + " · ".join(f"`{c[:200]}`" for c in conds) + "_") if conds else "\n_No filter: computed over all matching records._"
+
+
 def local_sql_answer(message: str, session: dict, out: dict, strict: bool = False):
-    """Local model writes SQL -> sqlguard -> read-only execution -> answer built from the rows (one retry on error).
-    strict=True: return None instead of an apology so the caller can fall back to the rule engine."""
-    ctx = _ctx_text(session)
+    """Local model writes SQL -> sqlguard + sanity checks -> read-only execution -> answer built from the rows (one retry).
+    strict=True: return None instead of an apology so the caller can fall back to the rule engine.
+    Conversation context is given to the model only when the question refers back to it ("this feeder", "its poles")."""
+    use_ctx = strict or BACK_REF.search(message)
+    ctx = _ctx_text(session) if use_ctx else ""
+    ctx_ids = {v["id"] for k, v in session["ctx"].items() if k in ("substation", "feeder", "dtc") and v} if use_ctx else set()
     sql = local_llm.generate_sql(message, ctx)
     if not sql and strict:
         return None
     if not sql:
         return ("That question can't be answered from the network database (or I couldn't map it to its tables). "
                 "Ask about substations, feeders, HT/LT poles, DTCs, connections, counts or locations.")
-    r = run_user_sql(sql)
+    problem = _sql_problems(sql, message, ctx_ids)
+    r = {"error": problem} if problem else run_user_sql(sql)
     if "error" in r:
         sql2 = local_llm.generate_sql(message, ctx, previous_sql=sql, error=r["error"])
-        r = run_user_sql(sql2) if sql2 else r
+        problem = _sql_problems(sql2, message, ctx_ids) if sql2 else None
+        r = ({"error": problem} if problem else run_user_sql(sql2)) if sql2 else r
     if "error" in r and strict:
         return None
     if "error" in r:
         return f"I couldn't build a valid query for that question ({r['error'][:160]}). Please rephrase it or name the substation / feeder / DTC."
     out["generic_sql"] = r["sql"]
+    scope = [f"{k} **{v['name']}**" for k, v in session["ctx"].items()
+             if k in ("substation", "feeder", "dtc") and v and use_ctx and re.search(rf"\b{v['id']}\b", r["sql"])]
+    out["note"] = (f"\n_Scope: {', '.join(scope)} (from this conversation)._" if scope else "") + _filters_text(r["sql"])
     cols, rows = r["columns"], r["rows"]
     if not rows:
         return "The query ran on the database and returned **no matching records**, so there is no data for that question."
@@ -833,6 +922,8 @@ def _nl2sql(message: str):
 
 
 # ------------------------------------------------------------------------- entrypoint
+SENSITIVE = re.compile(r"\b(users?|user ?names?|passwords?|passwd|otps?|log ?ins?|credentials?|auth\w*|tokens?|sessions?|"
+                       r"e-?mails?|mobile (?:no|nos|numbers?)|phone (?:no|nos|numbers?)|contact numbers?)\b", re.I)
 SQL_REQUEST = re.compile(r"\b(show|give|display|see|what)\b.*\b(sql|query|queries|tables? used)\b|\bsql (used|query)\b|एसक्यूएल", re.I)
 
 
@@ -865,6 +956,11 @@ def answer(message: str, session_id: str | None = None):
         return {"session_id": sid, "language": lang, "mode": "info", "answer": text, "table": None, "diagram": None, "map": None,
                 "sql": sql, "tables": _tables_of(sql)}
 
+    if SENSITIVE.search(message):
+        return {"session_id": sid, "language": lang, "mode": "refused", "table": None, "diagram": None, "map": None, "sql": [], "tables": [],
+                "answer": "I can't help with that: user accounts, passwords, OTPs, login sessions, tokens and personal contact details are "
+                          "deliberately blocked. I only answer questions about the electrical network (substations, feeders, DTCs, poles, connections)."}
+
     text = None
     if config.LLM_ENABLED:
         try:
@@ -885,6 +981,8 @@ def answer(message: str, session_id: str | None = None):
         prefer = out.pop("prefer_llm", False)
         try:
             text = local_sql_answer(message, session, out, strict=prefer)
+            note = out.pop("note", "")
+            text = text + note if text and note else text
             mode = f"local LLM ({config.OLLAMA_MODEL}) → SQL"
         except Exception as e:
             log.warning("local LLM failed: %s: %s", type(e).__name__, str(e)[:200])

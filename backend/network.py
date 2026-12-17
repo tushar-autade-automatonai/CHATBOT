@@ -75,6 +75,11 @@ def _names(kind):
     raise ValueError(kind)
 
 
+# everyday network words: one of these alone is not a name ("average pole height" must not pick feeder "POLE FACTORY")
+_GENERIC = {"pole", "poles", "line", "lines", "cable", "cables", "connection", "connections", "network", "underground",
+            "height", "map", "count", "total", "average", "list", "show", "power", "supply", "main", "new", "old"}
+
+
 def resolve(kind: str, text: str, limit: int = 5):
     """Fuzzy-match a name/code mentioned by the user. Returns [{id,name,code,score}], best first."""
     q = (text or "").lower()
@@ -103,7 +108,7 @@ def resolve(kind: str, text: str, limit: int = 5):
             if hit:
                 exact = sum(1 for x in tok if x == 1.0)
                 score = hit / len(nt) * 0.8 + 0.2 * (exact / max(len(qt), 1))
-        if score < 0.55 and any(t in qt and len(t) >= 3 and not t.isdigit() for t in nt):
+        if score < 0.55 and any(t in qt and len(t) >= 3 and not t.isdigit() and t not in _GENERIC for t in nt):
             score = 0.55                    # partial name: "SBH feeder" -> "11 kV SBH Colony" (ranked below fuller matches)
         if len(nt) >= 2 and len("".join(nt)) >= 6 and "".join(nt) in qsquash:
             score = max(score, 0.75)        # "polefactory" == "POLE FACTORY": same words typed without spaces (fallback only)

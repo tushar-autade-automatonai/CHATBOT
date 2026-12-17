@@ -20,7 +20,7 @@ const LAYERS = [
   ['subs', 'Substations', 'sq', SYM.sub], ['htline', 'HT lines (feeder colour)', 'ln', '#38bdf8'], ['ht', 'HT poles', 'c', SYM.ht],
   ['both', 'HT+LT poles', 'c', SYM.both], ['dtc', 'DTCs', 'tri', SYM.dtc], ['lt', 'LT poles', 'cs', SYM.lt],
   ['ltline', 'LT lines', 'ln', SYM.ltLine], ['ugline', 'Underground cables (dashed)', 'dash', SYM.ugHt],
-  ['equip', 'Pillars / RMUs / switches', 'dia', SYM.equip], ['unk', 'No connection record', 'ring', SYM.unk],
+  ['equip', 'Pillars, RMUs, switches, cable points', 'dia', SYM.equip], ['unk', 'No connection record', 'ring', SYM.unk],
 ]
 
 function Swatch({ shape, color }) {
@@ -273,7 +273,9 @@ export default function GisMap({ request, active }) {
       if (!vis(e.feeder_id)) continue
       const info = { type: e.type, title: e.nin || `asset #${e.asset_id}`, rows: [['Asset type', e.type_code], ['NIN', e.nin],
         ['Feeder', names.f[e.feeder_id] || 'not recorded'], ['Latitude', e.lat], ['Longitude', e.lon]] }
-      const mk = L.marker([e.lat, e.lon], { icon: eqIcon, zIndexOffset: 300 }).bindPopup(popupHtml(info))
+      const mk = (e.type_code === 'POLE'                 // dummy pole asset = cable route point: small dot
+        ? L.circleMarker([e.lat, e.lon], { renderer: G.rPts, radius: 2.8, color: '#0b1220', weight: 1, fillColor: SYM.equip, fillOpacity: 1 })
+        : L.marker([e.lat, e.lon], { icon: eqIcon, zIndexOffset: 300 })).bindPopup(popupHtml(info))
       mk.on('click', () => select(`a:${e.asset_id}`, info, [e.lat, e.lon]))
       mk.addTo(G.equip)
       idx.current.asset[e.asset_id] = { ll: [e.lat, e.lon], layer: mk, info, key: `a:${e.asset_id}` }

@@ -92,7 +92,7 @@ def map_data(substation_id: int | None = None, feeder_id: int | None = None, dtc
     if ids:
         # other recorded equipment (feeder pillars, RMUs, switches, transformers…) reached through live connections
         # from the scope's poles/DTCs/substation, followed through equipment only, so cable runs are drawn end to end
-        equipment = _equipment_near(ids)
+        equipment = _equipment_near(ids, where, params)
         ids = ids + [e["asset_id"] for e in equipment]
         all_conn = db.scalar(f"""SELECT count(*) FROM asset_connections c WHERE {net.ACTIVE_CONN}
                                  AND (c.from_asset_id = ANY(:ids) OR c.to_asset_id = ANY(:ids))""", {"ids": ids})
@@ -186,13 +186,29 @@ def _is_ug(ctype) -> bool:
     return bool(ctype) and ctype.strip().lower().startswith("underground")
 
 
-_EQUIP_NAME = {"FEEDER_PILLAR": "Feeder pillar", "RMU": "RMU", "SWITCH": "Switch", "POWER_TRANSFORMER": "Power transformer",
+_EQUIP_NAME = {"POLE": "Cable route point", "FEEDER_PILLAR": "Feeder pillar", "RMU": "RMU", "SWITCH": "Switch", "POWER_TRANSFORMER": "Power transformer",
                "BUSBAR": "Busbar", "INCOMING_FEEDER": "Incoming feeder", "DISTRIBUTION_TRANSFORMER": "Distribution transformer"}
 
 
-def _equipment_near(seed_ids, hops: int = 4, cap: int = 3000):
-    """Located non-pole assets linked to `seed_ids` by live connections, followed through equipment for up to `hops` steps."""
-    seen, frontier, out = set(seed_ids), list(seed_ids), []
+_EQUIP_OK = f"""a."isDelete" IS NOT TRUE AND {_HAS_XY} AND a.asset_type_code <> 'SUB_STATION'
+                AND (a.asset_type_code <> 'POLE' OR (a.is_dummy IS TRUE AND NOT EXISTS (SELECT 1 FROM pole_asset p WHERE p.asset_id = a.id)))"""
+
+
+def _equipment_near(seed_ids, scope_where: str, params: dict, hops: int = 4, cap: int = 3000):
+    """Located equipment the scope's recorded wiring runs through: pillars, RMUs, switches, transformers and
+    cable route points (dummy POLE assets with no pole record). Seeds are the scope's own poles/DTCs/substation plus
+    equipment on the scope's sites that has a live connection; links are then followed through equipment only."""
+    seen, out = set(seed_ids), []
+    own = db.records(f"""
+        SELECT DISTINCT a.id AS asset_id, a.nin, a.asset_type_code AS type_code, a.latitude AS lat, a.longitude AS lon
+        FROM assets a JOIN sites s ON s.id = a.site_id LEFT JOIN distribution_transformer_master m ON m.id = s.dtc_id
+        WHERE {scope_where} AND s."isDelete" IS NOT TRUE AND {_EQUIP_OK}
+          AND EXISTS (SELECT 1 FROM asset_connections c WHERE {net.ACTIVE_CONN} AND a.id IN (c.from_asset_id, c.to_asset_id))""",
+                     params, limit=cap)
+    frontier = list(seed_ids)
+    for r in own:
+        if r["asset_id"] not in seen:
+            seen.add(r["asset_id"]); frontier.append(r["asset_id"]); out.append(_equip(r))
     for _ in range(hops):
         if not frontier or len(out) >= cap:
             break
@@ -201,7 +217,7 @@ def _equipment_near(seed_ids, hops: int = 4, cap: int = 3000):
             FROM asset_connections c
             JOIN assets a ON a.id = CASE WHEN c.from_asset_id = ANY(:f) THEN c.to_asset_id ELSE c.from_asset_id END
             WHERE {net.ACTIVE_CONN} AND (c.from_asset_id = ANY(:f) OR c.to_asset_id = ANY(:f))
-              AND a."isDelete" IS NOT TRUE AND a.asset_type_code NOT IN ('POLE', 'SUB_STATION') AND {_HAS_XY}""",
+              AND {_EQUIP_OK}""",
                           {"f": frontier}, limit=cap)
         frontier = []
         for r in rows:
@@ -209,9 +225,13 @@ def _equipment_near(seed_ids, hops: int = 4, cap: int = 3000):
                 continue
             seen.add(r["asset_id"])
             frontier.append(r["asset_id"])
-            out.append({**r, "lat": float(r["lat"]), "lon": float(r["lon"]),
-                        "type": _EQUIP_NAME.get(r["type_code"], (r["type_code"] or "Equipment").replace("_", " ").title())})
+            out.append(_equip(r))
     return out[:cap]
+
+
+def _equip(r):
+    return {**r, "lat": float(r["lat"]), "lon": float(r["lon"]),
+            "type": _EQUIP_NAME.get(r["type_code"], (r["type_code"] or "Equipment").replace("_", " ").title())}
 
 
 def substation_points():
