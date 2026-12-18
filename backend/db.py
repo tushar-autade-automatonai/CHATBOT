@@ -4,6 +4,7 @@ import decimal
 import contextvars
 import logging
 import re
+import uuid
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL
 
@@ -62,6 +63,8 @@ def jsonable(v):
         return float(v)
     if isinstance(v, (dt.datetime, dt.date, dt.time)):
         return v.isoformat()
+    if isinstance(v, uuid.UUID):
+        return str(v)
     if isinstance(v, (bytes, memoryview)):
         return "<binary>"
     if isinstance(v, (list, tuple)):

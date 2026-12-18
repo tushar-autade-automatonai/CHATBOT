@@ -14,7 +14,7 @@ import re
 import uuid
 from cachetools import TTLCache
 
-from . import config, db, geo, llm, network as net, schema_ctx, sqlguard
+from . import config, db, geo, hierarchy, llm, local_llm, network as net, schema_ctx, spelling, sqlguard
 
 log = logging.getLogger("msedcl.assistant")
 
@@ -208,7 +208,8 @@ def build_system():
 
 def llm_answer(message: str, session: dict, out: dict):
     """Run the tool-using agent. Raises on infrastructure problems so the caller can fall back to rules."""
-    ctx = session["ctx"]
+    follow = bool(FOLLOW_UP.search(message))
+    ctx = session["ctx"] if follow else {}
     hint = ""
     if ctx:
         hint = "\n\nCONTEXT (entities from earlier in this conversation): " + json.dumps(
@@ -259,7 +260,7 @@ def llm_answer(message: str, session: dict, out: dict):
             return {"columns": schema_ctx.describe_table(args.get("table", ""))}
         return {"error": f"unknown tool {name}"}
 
-    msgs = session["history"][-8:] + [{"role": "user", "content": message + hint}]
+    msgs = (session["history"][-8:] if follow else []) + [{"role": "user", "content": message + hint}]
     text = llm.run_agent(build_system(), TOOLS, msgs, exec_tool)
     if called["n"] == 0 and re.search(r"\d", text):
         raise RuntimeError("LLM answered with numbers without querying the database")   # anti-fabrication guard
@@ -276,15 +277,27 @@ def _kinds_in(text: str):
     }
 
 
+REQ_LEADS = {"show", "list", "all", "the", "of", "many", "count", "give", "me", "find", "total", "number", "which", "each", "every",
+             "ht", "lt", "connected", "get", "display", "any", "are", "is", "what", "how", "a", "an", "no", "my", "these", "those", "and"}
+NARROW_WORD = {"dtc": r"\b(?:dtc|transformer)\b", "feeder": r"\bfeeder\b", "substation": r"\b(?:sub[- ]?station|s/s)\b"}
+FOLLOW_UP = re.compile(r"\b(this|that|these|those|same|its|their|above|previous|selected|current)\b|^\s*(and|also|what about|how about)\b", re.I)
+
+
 def find_scope(text: str, ctx: dict):
     """Most specific named entity in the message: dtc > feeder > substation. Falls back to conversation context."""
     found = {}
     order = ["dtc", "feeder", "substation"]
     # "<requested> in/of/under <scope>": the requested kind cannot be the scope, e.g. "feeders in X" -> X is a substation,
     # "dtcs in X" -> X is a feeder or substation
-    req = re.search(r"\b(feeders?|dtcs?|poles?)\s+(?:in|of|under|for|from|on|at)\b", text)
+    # ... but only when the noun is the thing asked for ("dtcs in X", "show feeder in X"), not the end of a name ("water works feeder in X")
+    req = None                                   # the requested noun: "feeder", "dtc" or "pole" (singular or plural)
+    for m in re.finditer(r"(?:^|(\S+)\s+)(feeders|dtcs|poles|feeder|dtc|pole)\s+(?:in|of|under|for|from|on|at)\b", text):
+        prev = (m.group(1) or "").lower()
+        if m.group(2).endswith("s") or not prev or prev in REQ_LEADS:
+            req = m.group(2)
+            break
     allowed = {"feeder": ["substation"], "dtc": ["feeder", "substation"], "pole": ["dtc", "feeder", "substation"]}[
-        "feeder" if req and req.group(1).startswith("feeder") else "dtc" if req and req.group(1).startswith("dtc") else "pole"] if req else None
+        "feeder" if req.startswith("feeder") else "dtc" if req.startswith("dtc") else "pole"] if req else None
     tail = re.search(r"\b(dtcs?|transformer|feeders?|sub[- ]?stations?|s/s)\W*$", text)   # "dtc in <name> feeder": the closing noun says what <name> is
     tail_kind = None if not tail else ("dtc" if tail.group(1).startswith(("dtc", "trans")) else "feeder" if tail.group(1).startswith("feeder") else "substation")
     if tail_kind:
@@ -303,6 +316,15 @@ def find_scope(text: str, ctx: dict):
         m = net.resolve(kind, text)
         if m and m[0]["score"] >= (0.55 if kind == hint_kind else 0.6):
             found[kind] = m
+    # "<name> feeder in <name> substation" / "<name> dtc in <name> feeder": the narrower entity named inside the wider one wins
+    for narrow, wide, col, tbl in (("dtc", "feeder", "feeder_id", "distribution_transformer_master"),
+                                   ("dtc", "substation", "sub_station_id", "distribution_transformer_master"),
+                                   ("feeder", "substation", "sub_station_id", "feeders")):
+        if (not allowed or narrow in allowed) and narrow in found and wide in found and re.search(NARROW_WORD[narrow] + r".{0,60}\b(in|of|under|from|at)\b.{0,60}" + NARROW_WORD[wide], text):
+            parents = {w["id"] for w in found[wide] if w["score"] >= 0.6}      # names overlap ("WATER WORKS" is a feeder and a substation): any good match
+            inside = [m for m in found[narrow] if db.scalar(f"SELECT {col} FROM {tbl} WHERE id = :i", {"i": m["id"]}) in parents]
+            if inside:
+                return narrow, inside[:1] if narrow != "dtc" else inside, narrow == "dtc" and len(inside) > 1
     for kind in order:
         if kind in found:
             ms = found[kind]
@@ -317,7 +339,20 @@ def find_scope(text: str, ctx: dict):
                 best = [x for x in ms if x["score"] >= ms[0]["score"] - 0.01]
                 return kind, best, len(best) > 1
             return kind, ms[:1] if not amb else ms[:5], amb
-    for kind in ("dtc", "feeder", "substation"):          # follow-up: reuse context
+    if not FOLLOW_UP.search(text):                        # each question stands on its own unless it refers back ("this feeder", "its poles")
+        return None, [], False
+    ref = re.search(r"\b(?:this|that|these|those|same|its|their|above|previous|selected|current)\s+(dtc|transformer|feeder|sub[- ]?station)", text)
+    pref = [] if not ref else ["dtc" if ref.group(1) in ("dtc", "transformer") else "feeder" if ref.group(1) == "feeder" else "substation"]
+    if pref and not ctx.get(pref[0]) and pref[0] != "dtc":        # "this feeder" after a DTC question: the DTC's own feeder / substation
+        src = ctx.get("dtc") or (ctx.get("feeder") if pref[0] == "substation" else None)
+        if src:
+            tbl = "distribution_transformer_master" if ctx.get("dtc") else "feeders"
+            col = "feeder_id" if pref[0] == "feeder" else "sub_station_id"
+            r = db.records(f"""SELECT x.id, x.name FROM {tbl} t JOIN {"feeders" if pref[0] == "feeder" else "sub_stations"} x ON x.id = t.{col}
+                               WHERE t.id = :i""", {"i": src["id"]})
+            if r:
+                return pref[0], [{"id": r[0]["id"], "name": r[0]["name"], "code": None, "from_ctx": True}], False
+    for kind in pref + ["dtc", "feeder", "substation"]:          # follow-up: reuse context, the kind named in "this feeder" first
         if ctx.get(kind):
             return kind, [{"id": ctx[kind]["id"], "name": ctx[kind]["name"], "code": None, "from_ctx": True}], False
     return None, [], False
@@ -380,7 +415,20 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
     ctx = session["ctx"]
     text = to_english_keywords(message).lower()
     kinds = _kinds_in(text)
+
+    # a specific pole by NIN ("4675/044211/201/HT/PL/054") or painted pole number ("pole number 123")
+    ident = _pole_ident(message)
+    if ident:
+        r = _pole_answer(ident, session, out)
+        if r:
+            return r
+
     kind, ents, ambiguous = find_scope(text, ctx)
+
+    # underground cables: whole database, or the substation / feeder / DTC named in this message
+    if UG_WORDS.search(text) and not ambiguous:
+        own = ents[0] if ents and not ents[0].get("from_ctx") else None
+        return _underground_answer(kind if own else None, own, session, out)
 
     # org-scoped generic question ("substations in Jalna division") -> schema-aware counting engine
     if re.search(r"\b(division|circle|region|zone|sub[- ]?division)\b", text) and re.search(r"\b(in|under|of|by|per|each)\b", text):
@@ -394,8 +442,8 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
         extra = (lambda e: f", feeder {_feeder_of(e['id'])}") if kind == "dtc" else (lambda e: "")
         return t("ambiguous", lang, kind=kind) + "\n" + "\n".join(f"• **{e['name']}** (code {e.get('code')}{extra(e)}, id {e['id']})" for e in ents)
 
-    named = re.search(r"\b(?!(?:all|the|each|every|this|that|its|their|of|in|under|which|any|show|give|list|me|total|count|how|many|and|for|on|by|per|no|with|same|selected|particular|a|an|my|our|current|whole|entire|same|other|next|previous)\b)[a-z0-9][a-z0-9\-]{2,}\s+(feeder|dtc|sub[- ]?stations?)\b", text)
-    if ents and ents[0].get("from_ctx") and named:
+    named = re.search(r"\b(?!(?:all|the|each|every|this|that|its|their|of|in|under|which|any|show|give|list|me|total|count|how|many|and|for|on|by|per|no|with|same|selected|particular|a|an|my|our|current|whole|entire|same|other|next|previous|count|find|list|display|number|numbers|get|are|is|there|what|where|have|has|ht|lt|connected|outgoing|incoming)\b)[a-z0-9][a-z0-9\-]{2,}\s+(feeder|dtc|sub[- ]?stations?)\b", text)
+    if (not ents or ents[0].get("from_ctx")) and named:
         nk = "substation" if named.group(1).startswith("sub") else named.group(1)
         return _unmatched(nk, named.group(0).rsplit(None, 1)[0], ctx, lang)       # a name was typed but matched nothing
 
@@ -408,6 +456,17 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
     if not ents:
         if wants_map or wants_diagram or wants_issues or wants_hier:
             return t("need_entity", lang)
+        cat = re.search(r"\b(ht\s*(?:\+|and|&)\s*lt|ht|lt|high tension|low tension)\b", text)
+        if kinds["pole"] and cat and re.search(r"\b(how many|total|count|number of)\b", text):
+            want = {"high tension": "HT", "low tension": "LT"}.get(cat.group(1), re.sub(r"\s*(\+|and|&)\s*", "+", cat.group(1)).upper())
+            rows = db.records(f"""SELECT {net.KIND} AS kind, count(*) AS n FROM pole_asset p
+                                  JOIN assets a ON a.id = p.asset_id AND a."isDelete" IS NOT TRUE GROUP BY 1""")
+            c = {r["kind"]: r["n"] for r in rows}
+            out["table"] = _tbl(["pole kind", "poles"], [[k, c.get(k, 0)] for k in ("HT", "HT+LT", "LT", "UNSPECIFIED")])
+            extra = f" Including HT+LT poles (which carry HT too): **{c.get('HT', 0) + c.get('HT+LT', 0):,}**." if want == "HT" else \
+                    f" Including HT+LT poles (which carry LT too): **{c.get('LT', 0) + c.get('HT+LT', 0):,}**." if want == "LT" else ""
+            return (f"There are **{c.get(want, 0):,} {want} poles** in the whole database (live records)." + extra +
+                    f"\nAll poles: {sum(c.values()):,} — HT {c.get('HT', 0):,}, HT+LT {c.get('HT+LT', 0):,}, LT {c.get('LT', 0):,}, unspecified {c.get('UNSPECIFIED', 0):,}.")
         if re.search(r"\b(how many|total|count|number of|show|list)\b", text) and (kinds["substation"] or kinds["feeder"] or kinds["dtc"] or kinds["pole"]):
             r = _nl2sql(message)
             if r:
@@ -416,6 +475,8 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
         return None
 
     ent = ents[0]
+    if ent.get("from_ctx") and not DOMAIN_WORDS.search(text):
+        return None                     # nothing about the network in this message: don't answer it with the previous entity
     if not ent.get("from_ctx"):
         own = set(net._norm(ent["name"]))
         kinds = _kinds_in(" ".join(w for w in re.findall(r"\S+", text) if re.sub(r"\W", "", w) not in own))
@@ -428,14 +489,26 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
 
     ctx[kind] = {"id": ent["id"], "name": ent["name"]}
     sid = _sub_of(kind, ent)
+    # attribute filters / aggregates the fixed intents don't model -> let the local model write the SQL, with the entity as context
+    own_words = set(net._norm(ent["name"]))
+    rest = " ".join(w for w in re.findall(r"\S+", text) if re.sub(r"\W", "", w) not in own_words)
+    if (ATTR_WORDS.search(rest) and not session.get("_rules_only") and config.LLM_PROVIDER == "ollama"
+            and not (wants_map or wants_diagram or wants_issues or wants_hier) and local_llm.available()):
+        out["prefer_llm"] = True
+        return None
     if sid:
         info = net.substation_info(sid)
         if info:
             ctx["substation"] = {"id": info["id"], "name": info["name"]}
 
-    ht = bool(re.search(r"\bht\b|high[- ]tension|11\s?kv", text))
+    ht = bool(re.search(r"\bht\b|high[- ]tension", text))          # not "11kv": feeder names contain it
     lt = bool(re.search(r"\blt\b|low[- ]tension", text))
     kfilter = "HT" if ht and not lt else ("LT" if lt and not ht else None)
+
+    if RANK_WORDS.search(text) and sid and kind in ("substation", "feeder") and not (wants_map or wants_diagram or wants_issues or wants_hier):
+        r = _rank_answer(kind, ent, sid, text, kinds, out)
+        if r:
+            return r
 
     if wants_map:
         if not sid:
@@ -486,6 +559,9 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
         out["table"] = _tbl(["issue", "NIN / name", "pole no / code"], rows)
         return "\n".join(lines)
 
+    if wants_hier and sid and kind == "substation":
+        return _hierarchy_answer(sid, session, out)
+
     if wants_hier and sid:
         tree = net.substation_tree(sid)
         out["diagram"] = {"substation_id": sid, "name": tree["substation"]["name"]}
@@ -498,6 +574,36 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
         out["table"] = _tbl(["feeder", "code", "DTCs", "HT poles", "LT poles", "total poles"],
                             [[f["name"], f["code"], f["dtc_count"], f["poles"]["HT"], f["poles"]["LT"], f["poles"]["total"]] for f in tree["feeders"]])
         return "\n".join(lines)
+
+    if kind == "dtc" and (re.search(r"\b(feed|feeds|fed|feeding|supply|supplies|source|tap)\b", text) or (ht and kinds["pole"] and not lt)):
+        h = hierarchy.dtc_lt_poles(ent["id"], page_size=1)
+        fb = h["fed_by_ht_poles"]
+        d0 = h["dtc"]
+        if not d0["asset_id"]:
+            return (f"DTC **{d0['name']}** (code {d0['code']}, feeder {d0['feeder']}) has no transformer asset in the database, "
+                    "so the HT pole feeding it cannot be determined from recorded connections.")
+        if not fb:
+            return (f"No live connection record joins DTC **{d0['name']}** (code {d0['code']}, feeder {d0['feeder']}) to an HT pole, "
+                    "so the database does not say which HT pole feeds it.")
+        out["table"] = _tbl(["HT pole NIN", "pole no", "kind", "latitude", "longitude"], [[x["nin"], x["pole_no"], x["kind"], x["lat"], x["lon"]] for x in fb])
+        res = _map_payload(d0["sub_station_id"], None, ent["id"], session)
+        if res:
+            out["map"] = {**res[0], "focus_asset_id": fb[0]["asset_id"]}
+        return (f"DTC **{d0['name']}** (code {d0['code']}, feeder **{d0['feeder']}**) is fed from **{len(fb)}** HT pole(s) by recorded connection: "
+                + ", ".join(f"**{x['nin'] or x['pole_no']}**" for x in fb) + f". It has **{n_(h['lt_total'])}** LT poles.")
+
+    if kind == "feeder" and ht and not lt and kinds["pole"] and not kinds["dtc"]:
+        h = hierarchy.feeder_ht_poles(ent["id"], page_size=300)
+        rows = [[p["nin"], p["pole_no"], p["kind"], p["pole_type"], p["pole_condition"], p["latitude"], p["longitude"], p["connections"],
+                 ", ".join(x["name"] for x in p["feeds_dtcs"]) or "–"] for p in h["poles"]]
+        out["table"] = _tbl(["NIN", "pole no", "kind", "type", "condition", "latitude", "longitude", "connections", "feeds DTC"], rows, h["total"] > len(rows))
+        res = _map_payload(_sub_of("feeder", ent), ent["id"], None, session)
+        if res:
+            out["map"] = {**res[0], "kinds": ["HT"]}
+        feeding = sum(1 for p in h["poles"] if p["feeds_dtcs"])
+        return (f"Feeder **{h['feeder']['name']}** ({h['feeder']['substation']}) has **{n_(h['total'])}** HT poles on its line "
+                f"(HT and HT+LT poles not assigned to a DTC). {n_(feeding)} of the listed poles feed a DTC through a recorded connection."
+                + (f"\nShowing {len(rows)} of {n_(h['total'])}." if h["total"] > len(rows) else ""))
 
     if kind == "dtc":
         d = net.dtc_detail(ent["id"], page_size=100, kind=kfilter)
@@ -561,6 +667,254 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
     return _overview_text(sid, lang, bullets=True, out=out)
 
 
+DOMAIN_WORDS = re.compile(r"\b(poles?|feeders?|dtcs?|transformers?|sub[- ]?stations?|ht|lt|connect\w*|map|diagram|hierarchy|network|"
+                          r"its?|their|them|this|that|those|these|same|there|count|how many|list|show|total|location|where|orphan\w*|"
+                          r"nin|code|capacity|condition|height|details?|summary|which|more|also|and)\b")
+RANK_WORDS = re.compile(r"\b(most|highest|maximum|max|top|largest|biggest|least|fewest|lowest|minimum|min|smallest)\b")
+
+
+UG_WORDS = re.compile(r"\b(underground|under[- ]ground|ug)\b|\bcables?\b")
+_UG_SCOPE = {"substation": "s.substation_id = :i", "dtc": "s.dtc_id = :i",
+             "feeder": "COALESCE(CASE WHEN m.is_delete = 0 THEN m.feeder_id END, s.feeder_id) = :i"}
+
+
+def _underground_answer(kind, ent, session, out):
+    """Underground connections = live asset_connections whose connection_type starts with 'Underground'."""
+    where, params = "TRUE", {}
+    if kind in _UG_SCOPE:
+        where, params = _UG_SCOPE[kind], {"i": ent["id"]}
+        session["ctx"][kind] = {"id": ent["id"], "name": ent["name"]}
+    rows = db.records(f"""
+        WITH ug AS (
+          SELECT c.id, c.connection_type, NULLIF(c.voltage_level, '') AS kv, c.cable_master_id,
+                 bool_and(a.latitude IS NOT NULL AND a.latitude <> 0) AS located
+          FROM asset_connections c
+          JOIN assets a ON a.id IN (c.from_asset_id, c.to_asset_id)
+          LEFT JOIN sites s ON s.id = a.site_id
+          LEFT JOIN distribution_transformer_master m ON m.id = s.dtc_id
+          WHERE {net.ACTIVE_CONN} AND c.connection_type ILIKE 'underground%'
+          GROUP BY c.id, c.connection_type, c.voltage_level, c.cable_master_id
+          HAVING bool_or({where}))
+        SELECT ug.connection_type, COALESCE(ug.kv || ' kV', cb.cable_type || ' cable', 'not recorded') AS level,
+               count(*) AS connections, count(cb.id) AS with_cable_record, round(sum(cb.section_length)::numeric, 1) AS cable_length_m,
+               count(*) FILTER (WHERE NOT ug.located) AS unlocated
+        FROM ug LEFT JOIN cable cb ON cb.id = ug.cable_master_id
+        GROUP BY 1, 2 ORDER BY 3 DESC""", params)
+    total = sum(r["connections"] for r in rows)
+    scope = f"{kind} **{ent['name']}**" if kind else "the whole database"
+    if not total:
+        return f"No underground connections are recorded for {scope} (asset_connections.connection_type 'Underground…')."
+    out["table"] = _tbl(["connection type", "voltage / cable", "connections", "with cable record", "cable length (m)"],
+                        [[r["connection_type"], r["level"], r["connections"], r["with_cable_record"], r["cable_length_m"]] for r in rows])
+    sub = _sub_of(kind, ent) if kind else None
+    if sub:
+        res = _map_payload(sub, ent["id"] if kind == "feeder" else None, ent["id"] if kind == "dtc" else None, session)
+        if res:
+            out["map"] = res[0]
+    lines = "\n".join(f"• {r['connection_type']} ({r['level']}): **{r['connections']}**" for r in rows)
+    unloc = sum(r["unlocated"] for r in rows)
+    lines += (f"\n\n{unloc} of them {"has" if unloc == 1 else "have"} an end with no coordinates in the database, so they cannot be drawn on the map." if unloc else "")
+    return (f"**{total}** underground connection(s) are recorded for {scope}:\n{lines}\n\n"
+            + ("They are drawn as dashed lines on the map (pink = HT, cyan = LT)." if sub else
+               "Open a substation on the GIS map to see them as dashed lines (pink = HT, cyan = LT)."))
+
+
+def _rank_answer(kind, ent, sid, text, kinds, out):
+    """'Which DTC / feeder has the most (or fewest) LT poles / HT poles / DTCs / orphan poles?' answered from the hierarchy counts."""
+    tree = net.substation_tree(sid)
+    asc = bool(re.search(r"\b(least|fewest|lowest|minimum|min|smallest)\b", text))
+    m = re.search(r"\bwhich\s+(dtc|transformer|feeder)", text)
+    target = ("feeder" if m.group(1) == "feeder" else "dtc") if m else ("dtc" if kind == "feeder" or kinds["dtc"] else "feeder")
+    if target == "feeder" and kind == "feeder":
+        return None
+    lt, ht = re.search(r"\blt\b|low[- ]tension", text), re.search(r"\bht\b|high[- ]tension", text)
+    if target == "feeder":
+        items = tree["feeders"]
+        name = lambda x: x["name"]
+        if kinds["dtc"] and not kinds["pole"]:
+            label, val = "DTCs", lambda x: x["dtc_count"]
+        elif lt and not ht:
+            label, val = "LT poles", lambda x: x["poles"]["LT"] + x["poles"]["HT+LT"]
+        elif ht and not lt:
+            label, val = "HT poles", lambda x: x["poles_direct"]["HT"] + x["poles_direct"]["HT+LT"]
+        else:
+            label, val = "poles", lambda x: x["poles"]["total"]
+        scope = f"substation **{tree['substation']['name']}**"
+    else:
+        items = [d for f in tree["feeders"] for d in f["dtcs"] if kind == "substation" or f["id"] == ent["id"]]
+        name = lambda x: f"{x['name']} ({x['code']})"
+        if re.search(r"\borphan", text):
+            label, val = "orphan poles", lambda x: x["orphan_poles"]
+        elif ht and not lt:
+            label, val = "HT poles", lambda x: x["poles"]["HT"] + x["poles"]["HT+LT"]
+        elif lt and not ht:
+            label, val = "LT poles", lambda x: x["poles"]["LT"] + x["poles"]["HT+LT"]
+        else:
+            label, val = "poles", lambda x: x["poles"]["total"]
+        scope = f"feeder **{ent['name']}**" if kind == "feeder" else f"substation **{tree['substation']['name']}**"
+    if not items:
+        return f"There are no {target}s recorded under {scope}."
+    ranked = sorted(items, key=lambda x: (val(x), name(x)) if asc else (-val(x), name(x)))
+    best = val(ranked[0])
+    top = [x for x in ranked if val(x) == best]
+    out["table"] = _tbl([target.upper() if target == "dtc" else "feeder", label], [[name(x), val(x)] for x in ranked[:25]], len(ranked) > 25)
+    word = "fewest" if asc else "most"
+    who = ", ".join(f"**{name(x)}**" for x in top[:5]) + (f" and {len(top) - 5} more" if len(top) > 5 else "")
+    return (f"Among the {len(items)} {target.upper() + 's' if target == 'dtc' else 'feeders'} under {scope}, {who} "
+            f"{'has' if len(top) == 1 else 'have'} the {word} {label}: **{n_(best)}**.")
+
+
+ATTR_WORDS = re.compile(r"\b(rusted|rust|damaged|broken|bend|bent|leaning|tilt\w*|good|bad|poor|condition|height|tall|metres?|meters?|"
+                        r"structure|material|average|avg|mean|sum|maximum|minimum|oldest|newest|installed|installation|year|capacity|kva|"
+                        r"phase|make|manufacturer|rsj|psc|rail|steel|cement|earth\w*|stay|guarding|cross[- ]?arm|insulator|street ?light)\b")
+_NIN = re.compile(r"(?<![\w/])([A-Za-z0-9-]+(?:/[A-Za-z0-9-]+){3,})(?![\w/])")
+_POLE_NO = re.compile(r"\bpole\s*(?:number|no\.?|num|#)\s*[:=]?\s*([A-Za-z0-9/-]+)", re.I)
+
+
+def _pole_ident(message: str):
+    m = _NIN.search(message)
+    if m:
+        return m.group(1)
+    m = _POLE_NO.search(message)
+    return m.group(1) if m else None
+
+
+def _pole_answer(ident: str, session: dict, out: dict):
+    rows = hierarchy.pole_detail(ident)
+    if not rows:
+        return f"No live pole with NIN or pole number **{ident}** exists in the database."
+    if len(rows) > 1:
+        out["table"] = _tbl(["NIN", "pole no", "kind", "substation", "feeder", "DTC"], [[r["nin"], r["pole_no"], r["kind"], r["substation"], r["feeder"], r["dtc"]] for r in rows])
+        return f"**{len(rows)}** poles match **{ident}**. Give the full NIN to pick one."
+    p = rows[0]
+    ctx = session["ctx"]
+    if p["substation_id"]:
+        ctx["substation"] = {"id": p["substation_id"], "name": p["substation"]}
+    if p["feeder_id"]:
+        ctx["feeder"] = {"id": p["feeder_id"], "name": p["feeder"]}
+    if p["dtc_id"]:
+        ctx["dtc"] = {"id": p["dtc_id"], "name": p["dtc"]}
+    place = " → ".join(x for x in [p["substation"], p["feeder"] and f"feeder {p['feeder']}",
+                                   p["dtc"] and f"DTC {p['dtc']} ({p['dtc_code']})"] if x) or "not linked to a substation, feeder or DTC"
+    nb = p["neighbours"]
+    out["table"] = _tbl(["connected to (NIN)", "asset type", "pole kind", "connection"],
+                        [[x["nin"], x["type"], x["kind"] or "–", x["connection_type"]] for x in nb])
+    if p["substation_id"]:
+        res = _map_payload(p["substation_id"], None if p["dtc_id"] else p["feeder_id"], p["dtc_id"], session)
+        if res:
+            out["map"] = {**res[0], "focus_asset_id": p["asset_id"]}
+    loc = f"{p['latitude']}, {p['longitude']}" if p["latitude"] is not None else "not recorded"
+    return (f"**{p['kind']} pole {p['nin']}**" + (f" (painted no. {p['pole_no']})" if p["pole_no"] else "") +
+            f"\nPosition in the network: {place}"
+            f"\nType: {p['pole_type'] or '–'} · structure: {p['pole_structure'] or '–'} · height: {p['pole_height'] or '–'} m · condition: {p['pole_condition'] or '–'} · voltage: {p['voltage_level'] or '–'}"
+            f"\nLocation (lat, lon): {loc}"
+            f"\nLive connections: **{len(nb)}**" + ("" if nb else " (no connection record — connection unknown)") +
+            (("\nFeeds DTC: " + ", ".join(f"**{x['name']}** ({x['code']})" for x in p["feeds_dtcs"])) if p["feeds_dtcs"] else ""))
+
+
+def _hierarchy_answer(sid: int, session: dict, out: dict):
+    h = hierarchy.substation_hierarchy(sid)
+    i, tt = h["substation"], h["totals"]
+    path = " → ".join(x for x in [i["region"], i["zone"], i["circle"], i["division"], i["sub_division"], i["bu"] and f"BU {i['bu']}"] if x)
+    lines = [f"**Hierarchy of {i['name']}** (Substation → Feeder → HT pole → DTC → LT pole)",
+             f"Org path: {path or 'not recorded'}",
+             f"Totals: **{tt['feeders']}** feeders · **{n_(tt['ht_poles'])}** HT poles ({n_(tt['ht_poles_feeding_dtcs'])} feed a DTC) · "
+             f"**{n_(tt['dtcs'])}** DTCs ({n_(tt['dtcs_linked_to_ht_pole'])} linked to an HT pole) · **{n_(tt['lt_poles_on_dtcs'])}** LT poles on DTCs"
+             + (f" · {n_(tt['lt_poles_without_dtc'])} LT poles with no DTC recorded" if tt["lt_poles_without_dtc"] else "") +
+             f" · {n_(tt['poles_total'])} poles in all.", ""]
+    for f in h["feeders"]:
+        lines.append(f"• Feeder **{f['name']}** — {n_(f['ht_poles'])} HT poles → {f['dtc_count']} DTCs ({f['dtcs_linked_to_ht_pole']} fed by a recorded HT pole) → {n_(f['lt_poles_on_dtcs'])} LT poles")
+    if h["dtcs_without_feeder"]:
+        lines.append(f"• {len(h['dtcs_without_feeder'])} DTCs have no feeder recorded.")
+    lines.append("\nHT pole → DTC links come only from recorded connections; a DTC with no such record is reported as not linked.")
+    out["table"] = _tbl(["feeder", "code", "HT poles", "HT poles feeding DTCs", "DTCs", "DTCs linked to HT pole", "LT poles on DTCs", "LT poles without DTC", "total poles"],
+                        [[f["name"], f["code"], f["ht_poles"], f["ht_poles_feeding_dtcs"], f["dtc_count"], f["dtcs_linked_to_ht_pole"],
+                          f["lt_poles_on_dtcs"], f["lt_poles_without_dtc"], f["poles_total"]] for f in h["feeders"]] +
+                        [["TOTAL", "", tt["ht_poles"], tt["ht_poles_feeding_dtcs"], tt["dtcs"], tt["dtcs_linked_to_ht_pole"],
+                          tt["lt_poles_on_dtcs"], tt["lt_poles_without_dtc"], tt["poles_total"]]])
+    out["diagram"] = {"substation_id": sid, "name": i["name"]}
+    out["hierarchy"] = {"substation_id": sid, "name": i["name"]}
+    res = _map_payload(sid, None, None, session)
+    if res:
+        out["map"] = res[0]
+    return "\n".join(lines)
+
+
+def _ctx_text(session):
+    c = session["ctx"]
+    tbl = {"substation": "sub_stations", "feeder": "feeders", "dtc": "distribution_transformer_master"}
+    parts = [f"{k} '{c[k]['name']}' -> {tbl[k]}.id = {c[k]['id']}" for k in ("substation", "feeder", "dtc") if c.get(k)]
+    return "; ".join(parts)
+
+
+_ID_FILTER = re.compile(r"\b(feeder_id|sub_station_id|substation_id|dtc_id|(?:feeders|sub_stations|distribution_transformer_master|f|ss|m|d)\.id)\)?\s*=\s*(\d+)", re.I)
+_CAT_WORDS = re.compile(r"\b(ht|lt|high tension|low tension|category|categories|type|types|kind|kinds)\b", re.I)
+
+
+def _sql_problems(sql: str, message: str, ctx_ids: set):
+    """Checks the small local model gets wrong: invented ids and filters the question never asked for."""
+    for col, val in _ID_FILTER.findall(sql):
+        if int(val) not in ctx_ids:
+            return (f"The filter {col} = {val} uses an id that is not one of the known entities. "
+                    "Do not invent ids: filter by name with ILIKE, or use only the ids given as Known entities.")
+    if re.search(r"coalesce\(\s*\w+\.dtc_id", sql, re.I):
+        return ("COALESCE(s.dtc_id, ...) mixes a DTC id with a feeder id. A pole's feeder is COALESCE(m.feeder_id, s.feeder_id) "
+                "with LEFT JOIN distribution_transformer_master m ON m.id = s.dtc_id AND m.is_delete = 0.")
+    if "pole_category" in sql and not _CAT_WORDS.search(message):
+        return "The question does not ask about HT/LT pole categories: remove the pole_category filter."
+    return None
+
+
+def _filters_text(sql: str) -> str:
+    """The WHERE conditions of a generated query, shown to the user so the scope of the number is never hidden."""
+    try:
+        import sqlglot
+        tree = sqlglot.parse_one(sql, read="postgres")
+        conds = [w.this.sql(dialect="postgres") for w in tree.find_all(sqlglot.exp.Where)]
+    except Exception:
+        return ""
+    return ("\n_Filters applied: " + " · ".join(f"`{c[:200]}`" for c in conds) + "_") if conds else "\n_No filter: computed over all matching records._"
+
+
+def local_sql_answer(message: str, session: dict, out: dict, strict: bool = False):
+    """Local model writes SQL -> sqlguard + sanity checks -> read-only execution -> answer built from the rows (one retry).
+    strict=True: return None instead of an apology so the caller can fall back to the rule engine.
+    Conversation context is given to the model only when the question refers back to it ("this feeder", "its poles")."""
+    use_ctx = strict or FOLLOW_UP.search(message)
+    ctx = _ctx_text(session) if use_ctx else ""
+    ctx_ids = {v["id"] for k, v in session["ctx"].items() if k in ("substation", "feeder", "dtc") and v} if use_ctx else set()
+    sql = local_llm.generate_sql(message, ctx)
+    if not sql and strict:
+        return None
+    if not sql:
+        return ("That question can't be answered from the network database (or I couldn't map it to its tables). "
+                "Ask about substations, feeders, HT/LT poles, DTCs, connections, counts or locations.")
+    problem = _sql_problems(sql, message, ctx_ids)
+    r = {"error": problem} if problem else run_user_sql(sql)
+    if "error" in r:
+        sql2 = local_llm.generate_sql(message, ctx, previous_sql=sql, error=r["error"])
+        problem = _sql_problems(sql2, message, ctx_ids) if sql2 else None
+        r = ({"error": problem} if problem else run_user_sql(sql2)) if sql2 else r
+    if "error" in r and strict:
+        return None
+    if "error" in r:
+        return f"I couldn't build a valid query for that question ({r['error'][:160]}). Please rephrase it or name the substation / feeder / DTC."
+    out["generic_sql"] = r["sql"]
+    scope = [f"{k} **{v['name']}**" for k, v in session["ctx"].items()
+             if k in ("substation", "feeder", "dtc") and v and use_ctx and re.search(rf"\b{v['id']}\b", r["sql"])]
+    out["note"] = (f"\n_Scope: {', '.join(scope)} (from this conversation)._" if scope else "") + _filters_text(r["sql"])
+    cols, rows = r["columns"], r["rows"]
+    if not rows:
+        return "The query ran on the database and returned **no matching records**, so there is no data for that question."
+    out["table"] = _tbl(cols, rows, r["truncated"])
+    if len(rows) == 1 and len(cols) == 1:
+        return f"**{cols[0].replace('_', ' ')}: {n_(rows[0][0]) if isinstance(rows[0][0], int) and not isinstance(rows[0][0], bool) else rows[0][0]}**\n(computed by a query on the live database — see the SQL below)"
+    if len(rows) == 1:
+        return "Result from the live database:\n" + "\n".join(f"• **{c.replace('_', ' ')}:** {v if v is not None else '–'}" for c, v in zip(cols, rows[0]))
+    return (f"The database returned **{n_(len(rows))}** rows" + (" (capped at the row limit)" if r["truncated"] else "") +
+            " — see the table. The query was generated by the local model and validated as read-only before it ran.")
+
+
 def _conn_note(d, lang):
     from collections import Counter
     if not d["poles"]:
@@ -599,13 +953,22 @@ def _nl2sql(message: str):
     if "e" not in _NL:
         _NL["e"] = NL2SQL(db.engine())
     try:
-        return _NL["e"].answer(message)
+        r = _NL["e"].answer(message)
     except Exception as e:
         log.warning("nl2sql failed: %s", e)
         return None
+    if r and r.get("sql"):
+        try:                       # same guard as every other free-form query: no sensitive tables
+            sqlguard.validate(r["sql"], set(schema_ctx.all_tables()))
+        except sqlguard.SQLRejected as e:
+            log.warning("nl2sql result discarded: %s", e)
+            return None
+    return r
 
 
 # ------------------------------------------------------------------------- entrypoint
+SENSITIVE = re.compile(r"\b(users?|user ?names?|passwords?|passwd|otps?|log ?ins?|credentials?|auth\w*|tokens?|sessions?|"
+                       r"e-?mails?|mobile (?:no|nos|numbers?)|phone (?:no|nos|numbers?)|contact numbers?)\b", re.I)
 SQL_REQUEST = re.compile(r"\b(show|give|display|see|what)\b.*\b(sql|query|queries|tables? used)\b|\bsql (used|query)\b|एसक्यूएल", re.I)
 
 
@@ -623,7 +986,17 @@ def _tables_of(stmts):
     return seen
 
 
-def answer(message: str, session_id: str | None = None):
+def _fresh_data():
+    """Every question is answered from the database as it is now (field-app edits included): drop short-lived caches."""
+    from . import graph
+    net._cache.clear()
+    net._names.cache_clear()
+    graph.invalidate()
+
+
+def answer(message: str, session_id: str | None = None, user: dict | None = None):
+    from . import auth, commands
+    user = user or dict(auth.ANON)
     sid, session = get_session(session_id)
     message = (message or "").strip()[:1000]
     lang = detect_language(message)
@@ -638,8 +1011,24 @@ def answer(message: str, session_id: str | None = None):
         return {"session_id": sid, "language": lang, "mode": "info", "answer": text, "table": None, "diagram": None, "map": None,
                 "sql": sql, "tables": _tables_of(sql)}
 
+    if SENSITIVE.search(message):
+        return {"session_id": sid, "language": lang, "mode": "refused", "table": None, "diagram": None, "map": None, "sql": [], "tables": [],
+                "answer": "I can't help with that: user accounts, passwords, OTPs, login sessions, tokens and personal contact details are "
+                          "deliberately blocked. I only answer questions about the electrical network (substations, feeders, DTCs, poles, connections)."}
+
+    _fresh_data()
+    message, fixes = spelling.correct(message)
     text = None
-    if config.LLM_ENABLED:
+    # edits (preview -> confirm), undo/redo/history and network/GIS analysis commands
+    try:
+        text = commands.handle(message, session, user, out)
+    except Exception as e:
+        log.exception("command error")
+        out.clear()
+        text = f"I hit an error while running that command: {str(getattr(e, 'orig', e)).splitlines()[0][:200]}. Nothing was changed."
+    if text is not None:
+        mode = "command"
+    if text is None and config.LLM_ENABLED:
         try:
             text = llm_answer(message, session, out)
             mode = "llm"
@@ -654,10 +1043,33 @@ def answer(message: str, session_id: str | None = None):
         except Exception as e:
             log.exception("rule engine error")
             text = f"I hit a database error while answering: {str(getattr(e, 'orig', e)).splitlines()[0][:200]}"
+    if text is None and config.LLM_PROVIDER == "ollama" and local_llm.available():
+        prefer = out.pop("prefer_llm", False)
+        try:
+            text = local_sql_answer(message, session, out, strict=prefer)
+            note = out.pop("note", "")
+            text = text + note if text and note else text
+            mode = f"local LLM ({config.OLLAMA_MODEL}) → SQL"
+        except Exception as e:
+            log.warning("local LLM failed: %s: %s", type(e).__name__, str(e)[:200])
+            text = None if prefer else ("The local language model did not respond in time, and the rule engine has no matching question type. "
+                                        "Try naming a substation, feeder, DTC or pole, e.g. \"HT poles of 11KV CHETNA feeder\".")
+        if text is None and prefer:            # model could not do it: answer what the rule engine can, without the attribute filter
+            session["_rules_only"] = True
+            try:
+                out.clear(); db.start_trace()
+                text = rule_answer(message, lang, session, out)
+                mode = "rules"
+                if text:
+                    text += "\n\n_Note: the condition/attribute in your question could not be applied automatically; the figures above are unfiltered._"
+            finally:
+                session.pop("_rules_only", None)
     if text is None:
         from nl2sql import SUGGESTIONS
         text = SUGGESTIONS + "\n• Show the complete diagram of substation 33KV PANNALALNAGAR\n• Identify orphan poles in 33KV PANNALALNAGAR"
 
+    if fixes:
+        text = "_(read as: " + ", ".join(f"{a} → {b}" for a, b in fixes) + ")_\n\n" + text
     trace = [s for s in db.get_trace() if "information_schema" not in s and "pg_class" not in s]
     if out.get("generic_sql"):
         trace.append(out["generic_sql"])
@@ -669,5 +1081,6 @@ def answer(message: str, session_id: str | None = None):
     session["history"] += [{"role": "user", "content": message}, {"role": "assistant", "content": text}]
     session["history"] = session["history"][-12:]
     return {"session_id": sid, "language": lang, "mode": mode, "answer": text, "table": out.get("table"),
-            "diagram": out.get("diagram"), "map": out.get("map"), "sql": seen[-6:], "tables": _tables_of(seen[-6:]),
+            "diagram": out.get("diagram"), "map": out.get("map"), "hierarchy": out.get("hierarchy"), "sql": seen[-6:], "tables": _tables_of(seen[-6:]),
+            "pending": out.get("pending"), "refresh": out.get("refresh", False), "user": {k: user.get(k) for k in ("username", "role", "authenticated")},
             "context": {k: v for k, v in session["ctx"].items() if k in ("substation", "feeder", "dtc")}}

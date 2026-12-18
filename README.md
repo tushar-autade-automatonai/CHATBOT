@@ -1,3 +1,5 @@
+> **Current app:** the MSEDCL GIS Network Assistant (`./startup.sh`, http://127.0.0.1:8000). See [NETWORK_ASSISTANT.md](NETWORK_ASSISTANT.md). The rest of this README describes the older Flask app.
+
 # 🤖 MSEDCL Chatbot - Electrical Distribution Network Assistant
 
 A modern, intelligent chatbot system for querying and analyzing MSEDCL (Maharashtra State Electricity Distribution Company Limited) electrical infrastructure data.

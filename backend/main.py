@@ -5,22 +5,24 @@ Run:  venv/bin/uvicorn backend.main:app --port 8000
 import logging
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import assistant, config, db, geo, network as net, reports
+from . import api_edit, assistant, auth, config, db, geo, hierarchy, local_llm, network as net, reports, tiles, writedb
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("msedcl")
 
 app = FastAPI(title="MSEDCL Network Data Assistant", version="2.0")
+app.add_middleware(GZipMiddleware, minimum_size=2048)          # map payloads shrink ~85%
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:8000", "http://127.0.0.1:8000"],
-    allow_methods=["GET", "POST"], allow_headers=["Content-Type"],
+    allow_methods=["GET", "POST"], allow_headers=["Content-Type", "Authorization"],
 )
 
 
@@ -44,13 +46,18 @@ def health():
         ok = True
     except Exception:
         ok = False
-    return {"status": "ok" if ok else "degraded", "database": "connected" if ok else "unreachable",
-            "mode": "llm" if config.LLM_ENABLED else "rules"}          # booleans only, no credentials
+    llm = local_llm.status() if config.LLM_PROVIDER == "ollama" else {"provider": config.LLM_PROVIDER, "ready": config.LLM_ENABLED}
+    mode = "llm" if config.LLM_ENABLED else ("rules + local LLM" if llm.get("ready") else "rules")
+    return {"status": "ok" if ok else "degraded", "database": "connected" if ok else "unreachable", "db_name": config.DB_NAME,
+            "mode": mode, "llm": llm, "tiles": tiles.status(), "editing": writedb.ready()}      # no credentials
 
 
 @app.post("/api/chat")
-def chat(body: ChatIn):
-    return assistant.answer(body.message, body.session_id)
+def chat(body: ChatIn, user: dict = Depends(auth.current_user)):
+    return assistant.answer(body.message, body.session_id, user)
+
+
+app.include_router(api_edit.router)
 
 
 def _filters(region, zone, circle, division, sub_division, bu, substation, feeder):
@@ -128,6 +135,75 @@ def dtc_trace(did: int):
 @app.get("/api/network/feeder/{fid}/poles")
 def feeder_poles(fid: int, page: int = Query(1, ge=1), page_size: int = Query(100, ge=1, le=500)):
     return net.feeder_direct_poles(fid, page, page_size)
+
+
+# ---- Substation -> Feeder -> HT pole -> DTC -> LT pole
+@app.get("/api/hierarchy/substation/{sid}")
+def hierarchy_substation(sid: int):
+    h = hierarchy.substation_hierarchy(sid)
+    if not h:
+        raise HTTPException(404, "Substation not found")
+    return h
+
+
+@app.get("/api/hierarchy/feeder/{fid}/ht-poles")
+def hierarchy_ht_poles(fid: int, page: int = Query(1, ge=1), page_size: int = Query(100, ge=1, le=1000)):
+    r = hierarchy.feeder_ht_poles(fid, page, page_size)
+    if not r:
+        raise HTTPException(404, "Feeder not found")
+    return r
+
+
+@app.get("/api/hierarchy/dtc/{did}/lt-poles")
+def hierarchy_lt_poles(did: int, page: int = Query(1, ge=1), page_size: int = Query(100, ge=1, le=1000)):
+    r = hierarchy.dtc_lt_poles(did, page, page_size)
+    if not r:
+        raise HTTPException(404, "DTC not found")
+    return r
+
+
+@app.get("/api/pole")
+def pole(q: str = Query(..., min_length=1, max_length=120)):
+    return {"matches": hierarchy.pole_detail(q)}
+
+
+@app.get("/api/map/substations")
+def map_substations():
+    return geo.substation_points()
+
+
+@app.get("/api/search")
+def search(q: str = Query("", max_length=80), limit: int = Query(8, ge=1, le=25)):
+    return {"results": geo.search(q, limit)}
+
+
+@app.get("/api/tiles/status")
+def tile_status():
+    return tiles.status()
+
+
+@app.get("/tiles/basemap.pmtiles")
+def basemap_pmtiles():
+    f = tiles.pmtiles_path()
+    if not f.is_file():
+        raise HTTPException(404, "No offline base map yet - run tools/download_offline_map.sh once.")
+    return FileResponse(f, media_type="application/octet-stream")      # Starlette answers Range requests
+
+
+@app.get("/tiles/assets/{rel:path}")
+def basemap_asset(rel: str):
+    f, mime = tiles.asset_path(rel)
+    if not f:
+        raise HTTPException(404, "Not available offline - run tools/download_offline_map.sh once.")
+    return FileResponse(f, media_type=mime, headers={"Cache-Control": "public, max-age=604800"})
+
+
+@app.get("/tiles/{layer}/{z}/{x}/{y}.png")
+def tile(layer: str, z: int, x: int, y: int):
+    data, src = tiles.get_tile(layer, z, x, y)
+    if data is None:
+        return Response(status_code=404, headers={"Cache-Control": "no-store", "X-Tile": src})
+    return Response(data, media_type="image/png", headers={"Cache-Control": "public, max-age=604800", "X-Tile": src})
 
 
 # ---- serve the built React app (frontend/dist) from the same origin when present

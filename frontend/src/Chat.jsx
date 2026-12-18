@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { api, fmt } from './api.js'
+import { api, dataChanged, exportTable, fmt } from './api.js'
 import ChatMap from './ChatMap.jsx'
+import PreviewCard from './PreviewCard.jsx'
 
 const render = (t) =>
   t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -8,7 +9,19 @@ const render = (t) =>
     .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\n/g, '<br>')
 
 const CHIPS = [
-  'Show total feeder, DTC and pole counts for Pannalalnagar substation',
+  'Show the complete hierarchy of Pannalalnagar substation',
+  'Find cut points in 11KV CHETNA feeder',
+  'Show all DTCs and their outgoing LT lines in 11 kV DUDH DAIRY feeder',
+  'Check missing attributes for all poles in Pannalalnagar substation',
+  'Find trees within the configured safety distance of HT lines in Pannalalnagar substation',
+  'Show span anomalies and gps correction suggestions in POLE FACTORY substation',
+  'Move pole asset 68 to latitude 19.874177 and longitude 75.331529',
+  'Undo my last change',
+  'Show my changes',
+  'HT poles of 11KV CHETNA feeder',
+  'Which HT pole feeds MANTRI DP DTC?',
+  'Which DTC under 11KV CHETNA has the most LT poles?',
+  'Count rusted poles under 11KV CHETNA feeder',
   'Show all feeders under Pannalalnagar substation',
   'How many HT and LT poles are connected to Vishwarup Hall DTC?',
   'Identify orphan poles in Pannalalnagar substation',
@@ -31,22 +44,24 @@ function DataTable({ t }) {
       <div className="tbl-foot">
         {t.rows.length > 8 && <a onClick={() => setOpen(!open)}>{open ? 'Show fewer' : `Show all ${t.rows.length} rows`}</a>}
         {t.truncated && <span className="muted"> · result capped at the row limit</span>}
+        <span className="tbl-x"><a onClick={() => exportTable(t, 'csv')}>⬇ CSV</a> · <a onClick={() => exportTable(t, 'xlsx')}>⬇ Excel</a></span>
       </div>
     </div>
   )
 }
 
-function Bubble({ m, onDiagram, onMap }) {
+function Bubble({ m, onDiagram, onMap, onHierarchy }) {
   const [sql, setSql] = useState(false)
   if (m.role === 'user') return <div className="msg user"><div className="bubble">{m.text}</div></div>
   return (
     <div className="msg bot">
       <div className="bubble">
         <div dangerouslySetInnerHTML={{ __html: render(m.text) }} />
-        <DataTable t={m.table} />
+        {m.pending?.pending_id ? <PreviewCard preview={m.pending} /> : <DataTable t={m.table} />}
         {m.diagram && <button className="btn" onClick={() => onDiagram(m.diagram)}>🕸️ Open interactive diagram</button>}
-        {m.map && <ChatMap req={m.map} />}
-        {m.map && <button className="btn" onClick={() => onMap(m.map)}>🗺️ Open full-size map</button>}
+        {m.map && !m.map.analysis && !m.pending && <ChatMap req={m.map} />}
+        {m.map && <button className="btn" onClick={() => onMap(m.map)}>🗺️ {m.map.analysis ? 'Show on GIS map' : m.map.compare ? 'Show before / after on GIS map' : 'Open in GIS map'}</button>}
+        {m.hierarchy && <button className="btn" style={{ marginLeft: 8 }} onClick={() => onHierarchy(m.hierarchy)}>🌳 Open hierarchy tables</button>}
         {m.sql?.length > 0 && (
           <div className="sqlbox">
             <a onClick={() => setSql(!sql)}>{sql ? '▾' : '▸'} SQL & tables used</a>
@@ -62,7 +77,7 @@ function Bubble({ m, onDiagram, onMap }) {
   )
 }
 
-export default function Chat({ onDiagram, onMap }) {
+export default function Chat({ onDiagram, onMap, onHierarchy }) {
   const [msgs, setMsgs] = useState([{ role: 'bot', text: 'Ask me about substations, feeders, DTCs, poles and their connections — in English or मराठी.\nTry **"Show the complete diagram of Pannalalnagar substation"**.' }])
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
@@ -78,8 +93,9 @@ export default function Chat({ onDiagram, onMap }) {
     try {
       const r = await api.chat(q, sid)
       setSid(r.session_id)
-      setMsgs((m) => [...m, { role: 'bot', text: r.answer, table: r.table, diagram: r.diagram, map: r.map, sql: r.sql, tables: r.tables, mode: r.mode }])
-      if (r.diagram) onDiagram(r.diagram)
+      setMsgs((m) => [...m, { role: 'bot', text: r.answer, table: r.table, diagram: r.diagram, map: r.map, hierarchy: r.hierarchy, sql: r.sql, tables: r.tables, mode: r.mode, pending: r.pending }])
+      if (r.diagram && !r.map) onDiagram(r.diagram)
+      if (r.refresh) dataChanged({ map: r.map?.compare })
     } catch (e) {
       setMsgs((m) => [...m, { role: 'bot', text: `Sorry — ${e.message}` }])
     } finally { setBusy(false) }
@@ -88,7 +104,7 @@ export default function Chat({ onDiagram, onMap }) {
   return (
     <div className="panel chat">
       <div className="chat-scroll">
-        {msgs.map((m, i) => <Bubble key={i} m={m} onDiagram={onDiagram} onMap={onMap} />)}
+        {msgs.map((m, i) => <Bubble key={i} m={m} onDiagram={onDiagram} onMap={onMap} onHierarchy={onHierarchy} />)}
         {busy && <div className="msg bot"><div className="bubble typing"><span /><span /><span /></div></div>}
         <div ref={end} />
       </div>

@@ -65,7 +65,7 @@ def test_dtc_pole_counts_match_tree():
 def test_chat_does_not_invent_unknown_entities():
     r = assistant.answer("show the complete diagram of Atlantis substation")
     assert r["diagram"] is None
-    assert "couldn't match" in r["answer"]
+    assert "couldn't match" in r["answer"] or "couldn't find a substation" in r["answer"]
 
 
 def test_ambiguous_dtc_names_are_not_guessed():

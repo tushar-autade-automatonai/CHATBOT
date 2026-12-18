@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MSEDCL Chatbot</title>
+<body style="font-family:sans-serif;max-width:600px;margin:20px auto">
+<h3>MSEDCL Chatbot</h3>
+<div id="log" style="white-space:pre-wrap"></div>
+<form id="f">
+  <input id="m" style="width:80%" placeholder="Ask something" required>
+  <button>Send</button>
+</form>
+<script>
+f.onsubmit = async e => {
+  e.preventDefault();
+  const text = m.value;
+  m.value = '';
+  log.append('You: ' + text + '\n');
+  try {
+    const r = await fetch('/api/chat', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({message: text})
+    });
+    const d = await r.json();
+    log.append('Bot: ' + (d.response || d.reply || d.message || JSON.stringify(d, null, 2)) + '\n\n');
+  } catch (err) {
+    log.append('Error: ' + err.message + '\n\n');
+  }
+};
+</script>
