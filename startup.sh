@@ -12,7 +12,7 @@ set -a; . ./.env; set +a
 
 # ---- Python environment (installs from vendor/wheels when present, so it also works offline)
 [ -x venv/bin/python ] || python3 -m venv venv
-if ! venv/bin/python -c "import fastapi, uvicorn, sqlglot, httpx, openpyxl, reportlab, psycopg2, cachetools, dotenv" 2>/dev/null; then
+if ! venv/bin/python -c "import fastapi, uvicorn, sqlglot, httpx, openpyxl, reportlab, psycopg2, cachetools, dotenv, pmtiles, mapbox_vector_tile" 2>/dev/null; then
   if [ -d vendor/wheels ]; then venv/bin/pip install -q --no-index --find-links vendor/wheels -r requirements.txt
   else venv/bin/pip install -q -r requirements.txt; fi
 fi
@@ -43,6 +43,7 @@ if [ "${LLM_PROVIDER:-ollama}" = "ollama" ]; then
 fi
 
 [ -f "${TILE_DIR:-data/tiles}/basemap.pmtiles" ] || echo "NOTE: no offline street map yet - run tools/download_offline_map.sh once while online (the network is drawn either way)."
+[ -n "${EDIT_PASSWORD:-}" ] || echo "NOTE: editing is off (read-only). Enable audited editing once with: tools/apply_migrations.sh, then venv/bin/python -m tools.users add <name> --role admin"
 
 if [ "${1:-}" = "--dev" ]; then
   trap 'kill 0' EXIT

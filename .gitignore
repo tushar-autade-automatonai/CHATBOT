@@ -41,3 +41,6 @@ Thumbs.db
 data/tiles/
 tools/bin/
 vendor/
+
+# Row backups of bulk edits (may contain network data)
+data/backups/

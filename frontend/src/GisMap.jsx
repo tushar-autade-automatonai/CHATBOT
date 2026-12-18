@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
-import { api, fmt } from './api.js'
+import { api, fmt, session } from './api.js'
 import { tileStatus, defaultBase, makeBase } from './basemap.js'
+import AssetPanel from './AssetPanel.jsx'
+import { ANALYSES, buildLayers, summaryOf } from './analysisLayers.js'
 
 // GIS view of the live network. Every point is an asset's own recorded coordinate; every line is a live asset_connections
-// record. Tiles come from the backend's local cache (/tiles/...), so the map also works offline.
+// record. The street map underneath is MapLibre GL drawing the offline OpenStreetMap extract served by the backend.
+// Selecting an asset opens its full record; Editors/Admins can move it (type or drag), change attributes or mapping -
+// always through a preview + confirm, and every change is undoable.
 
 export const FEEDER_COLORS = ['#38bdf8', '#f472b6', '#facc15', '#a78bfa', '#fb7185', '#2dd4bf', '#fb923c', '#60a5fa', '#e879f9', '#a3e635', '#f87171', '#c084fc']
 const SYM = { sub: '#ef4444', subOff: '#7f1d1d', ht: '#f97316', both: '#eab308', lt: '#22c55e', dtc: '#a855f7', ltLine: '#4ade80', ugHt: '#f472b6', ugLt: '#67e8f9', equip: '#06b6d4', unk: '#ff4d4d', sel: '#fde047' }
@@ -15,6 +19,8 @@ const popupHtml = (info) => `<div class="gp"><div class="gp-t">${esc(info.type)}
 const subIcon = L.divIcon({ className: '', html: '<div class="gis-sub">⚡</div>', iconSize: [28, 28], iconAnchor: [14, 14] })
 const eqIcon = L.divIcon({ className: '', html: '<div class="gis-eq"></div>', iconSize: [12, 12], iconAnchor: [6, 6] })
 const dtcIcon = L.divIcon({ className: '', html: '<div class="gis-dtc"><i></i></div>', iconSize: [18, 16], iconAnchor: [9, 11] })
+const dragIcon = L.divIcon({ className: '', html: '<div class="gis-drag">✥</div>', iconSize: [26, 26], iconAnchor: [13, 13] })
+const afterIcon = L.divIcon({ className: '', html: '<div class="gis-after"></div>', iconSize: [16, 16], iconAnchor: [8, 8] })
 
 const LAYERS = [
   ['subs', 'Substations', 'sq', SYM.sub], ['htline', 'HT lines (feeder colour)', 'ln', '#38bdf8'], ['ht', 'HT poles', 'c', SYM.ht],
@@ -142,6 +148,19 @@ export default function GisMap({ request, active }) {
   const [q, setQ] = useState('')
   const [hits, setHits] = useState([])
   const [tileMiss, setTileMiss] = useState(0)
+  const dataRef = useRef(null)
+  const measureFrom = useRef(null)
+  const dragMk = useRef(null)
+  const [selAsset, setSelAsset] = useState(null)       // asset id shown in the asset panel
+  const [dragging, setDragging] = useState(false)
+  const [dragLL, setDragLL] = useState(null)
+  const [cmp, setCmp] = useState(null)                 // {asset_id, before, after, distance_m, proposed}
+  const [ana, setAna] = useState(null)                 // {type, kind, id, data, layers}
+  const [anaOn, setAnaOn] = useState({})
+  const [anaBusy, setAnaBusy] = useState(false)
+  const [anaScope, setAnaScope] = useState('substation')
+  const [note, setNote] = useState(null)               // measure / trace result line
+  const [reloadN, setReloadN] = useState(0)
 
   // ---- map instance, panes (lines under points), base layer
   useEffect(() => {
@@ -151,6 +170,10 @@ export default function GisMap({ request, active }) {
     m.createPane('gLines').style.zIndex = 410
     m.createPane('gPoints').style.zIndex = 420
     m.createPane('gSel').style.zIndex = 640
+    m.createPane('gAna').style.zIndex = 430
+    m.createPane('gHl').style.zIndex = 600
+    groups.current.rHl = L.svg({ pane: 'gHl' })
+    for (const k of ['hl', 'cmp']) groups.current[k] = L.layerGroup().addTo(m)
     groups.current.rLines = L.canvas({ pane: 'gLines' })
     groups.current.rPts = L.canvas({ pane: 'gPoints', tolerance: 3 })
     for (const k of ['subs', 'htline', 'ltline', 'ugline', 'equip', 'ht', 'both', 'lt', 'unk', 'dtc', 'sub1']) groups.current[k] = L.layerGroup().addTo(m)
@@ -172,14 +195,35 @@ export default function GisMap({ request, active }) {
   }, [base, tst])
 
   // ---- selection: highlight ring + info card + popup
+  const assetOfKey = (key) => {
+    const [k, v] = key.split(':')
+    const id = Number(v)
+    if (k === 'a') return id
+    if (k === 'dtc') return idx.current.dtc[id] || null
+    if (k === 's' && dataRef.current?.substation?.id === id) return dataRef.current.substation.asset_id || null
+    return null
+  }
   const select = useCallback((key, info, ll, layer, zoom) => {
     const m = map.current
     if (!m) return
+    const aid = assetOfKey(key)
+    if (aid && measureFrom.current && measureFrom.current !== aid) {           // second click of a measurement
+      const from = measureFrom.current
+      measureFrom.current = null
+      api.distance(from, aid).then((d) => {
+        const a = idx.current.asset[from]?.ll, b = idx.current.asset[aid]?.ll
+        if (a && b) L.polyline([a, b], { renderer: groups.current.rHl, color: '#fde047', weight: 2.5, dashArray: '6 6' })
+          .bindTooltip(`${d.straight_m} m`, { permanent: true, direction: 'center', className: 'gis-meas' }).addTo(groups.current.hl)
+        setNote(`📏 ${d.straight_m.toLocaleString('en-IN')} m straight line` + (d.along_network ? ` · ${d.along_network.length_m.toLocaleString('en-IN')} m along ${d.along_network.hops} recorded spans` : ' · not connected through recorded connections'))
+      }).catch((e) => setNote(e.message))
+    }
+    if (aid) setSelAsset(aid)
     if (selRing.current) m.removeLayer(selRing.current)
     if (ll) {
       selRing.current = L.circleMarker(ll, { pane: 'gSel', radius: 13, color: SYM.sel, weight: 3, fill: false, interactive: false }).addTo(m)
       if (zoom) m.flyTo(ll, Math.max(m.getZoom(), zoom), { duration: 0.6 })
-      if (layer) setTimeout(() => layer.openPopup(), zoom ? 650 : 0)
+      if (layer && !aid) setTimeout(() => layer.openPopup(), zoom ? 650 : 0)      // assets open the asset panel instead
+      if (aid) m.closePopup()
     }
     setSel({ key, info })
   }, [])
@@ -210,22 +254,51 @@ export default function GisMap({ request, active }) {
 
   // ---- chat / dashboard request -> scope + focus
   useEffect(() => {
-    if (!request?.substation_id) return
+    if (!request) return
+    if (request.compare?.after) setCmp({ ...request.compare, proposed: false })
+    if (request.analysis && request.analysis.type !== 'trace' && request.analysis.type !== 'compare') {
+      const a = request.analysis
+      const type = a.type === 'gis' ? (a.show || 'trees') : a.type
+      if (ANALYSES.some(([k]) => k === type)) runAnalysis(type, a.kind, a.id, a.show)
+    }
+    if (request.analysis?.type === 'trace' && request.analysis.asset_id) setTimeout(() => showTrace(request.analysis.asset_id), 900)
+    if (!request.substation_id && request.focus_asset_id) {            // from the history list: find the asset's substation
+      api.asset(request.focus_asset_id).then((d) => {
+        const s = d.site?.substation_id
+        if (!s) { setSelAsset(request.focus_asset_id); return }
+        pending.current = { asset_id: request.focus_asset_id }
+        if (s === sid && data) applyFocus(pending.current); else setSid(s)
+      }).catch((e) => setErr(e.message))
+      return
+    }
+    if (!request.substation_id) return
     pending.current = { feeder_id: request.feeder_id, dtc_id: request.dtc_id, asset_id: request.focus_asset_id }
     if (request.substation_id === sid && data) applyFocus(pending.current)
     else setSid(request.substation_id)
   }, [request])
 
-  // ---- load substation network + hierarchy
+  // ---- load substation network + hierarchy (again after any confirmed edit / undo / redo)
   useEffect(() => {
     if (!sid) { setData(null); setHier(null); return }
     let dead = false
-    setBusy(true); setErr(null); setOffF({})
+    setBusy(true); setErr(null)
+    if (!reloadN) setOffF({})
     Promise.all([api.map({ substation_id: sid }), api.hierarchy(sid)])
-      .then(([d, h]) => { if (!dead) { setData(d); setHier(h) } })
+      .then(([d, h]) => { if (!dead) { if (reloadN) fitted.current = d; setData(d); setHier(h) } })
       .catch((e) => !dead && setErr(e.message)).finally(() => !dead && setBusy(false))
     return () => { dead = true }
-  }, [sid])
+  }, [sid, reloadN])
+  useEffect(() => { dataRef.current = data }, [data])
+  useEffect(() => {
+    const f = (e) => {
+      setReloadN((n) => n + 1)
+      const mp = e.detail?.map
+      if (mp?.after && mp?.before) setCmp({ ...mp, proposed: false })
+      setAna((a) => (a ? { ...a, stale: true } : a))
+    }
+    window.addEventListener('msedcl:data-changed', f)
+    return () => window.removeEventListener('msedcl:data-changed', f)
+  }, [])
 
   const fcolor = useMemo(() => Object.fromEntries((data?.feeders || []).map((f, i) => [f.id, FEEDER_COLORS[i % FEEDER_COLORS.length]])), [data])
   const names = useMemo(() => ({
@@ -302,7 +375,7 @@ export default function GisMap({ request, active }) {
         ['Voltage', p.voltage_level], ['Feeder', names.f[p.feeder_id]], ['DTC', p.dtc_id ? names.d[p.dtc_id] || `#${p.dtc_id}` : 'none (feeder line)'],
         ['Connections drawn', p.connected ? deg[p.asset_id] || 0 : 'no connection record (unknown)'], ['Latitude', p.lat], ['Longitude', p.lon]] }
       const mk = L.circleMarker([p.lat, p.lon], { renderer: G.rPts, radius: k === 'lt' ? 3.6 : 5, color: '#0b1220', weight: 1, fillColor: SYM[k], fillOpacity: 0.95 })
-        .bindPopup(popupHtml(info))
+        .bindPopup(popupHtml(info), { autoClose: true })
       mk.on('click', () => select(`a:${p.asset_id}`, info, [p.lat, p.lon]))
       mk.addTo(G[k])
       idx.current.asset[p.asset_id] = { ll: [p.lat, p.lon], layer: mk, info, key: `a:${p.asset_id}` }
@@ -339,6 +412,7 @@ export default function GisMap({ request, active }) {
       const it = idx.current.asset[f.asset_id]
       return select(it.key, it.info, it.ll, it.layer, 18)
     }
+    if (f.asset_id) setSelAsset(f.asset_id)
     if (f.dtc_id) {
       const a = idx.current.dtc[f.dtc_id]
       fitScope((p) => p.dtc_id === f.dtc_id)
@@ -376,11 +450,107 @@ export default function GisMap({ request, active }) {
   }
 
   const back = () => {
-    setSid(null); setSel(null)
+    setSid(null); setSel(null); setSelAsset(null); clearOverlays()
     if (selRing.current) { map.current.removeLayer(selRing.current); selRing.current = null }
     const pts = overview?.substations.filter((s) => s.has_network).map((s) => [s.lat, s.lon])
     if (pts?.length) map.current.fitBounds(L.latLngBounds(pts).pad(0.5), { maxZoom: 12 })
   }
+
+  // ---- overlays: highlight / trace / compare / drag / analysis
+  function clearOverlays() {
+    groups.current.hl?.clearLayers(); setNote(null); setCmp(null); setDragging(false)
+    if (ana) for (const l of ana.layers) map.current.removeLayer(l.group)
+    setAna(null)
+  }
+  function highlight(d) {
+    const g = groups.current.hl
+    g.clearLayers()
+    const a = [d.asset.latitude, d.asset.longitude]
+    if (a[0] == null) return setNote('This asset has no coordinates.')
+    let n = 0
+    for (const c of d.connections.filter((x) => !x.deleted && x.other_lat != null)) {
+      const out = c.direction === 'outgoing'
+      L.polyline([a, [c.other_lat, c.other_lon]], { renderer: groups.current.rHl, color: out ? '#fb923c' : '#38bdf8', weight: 5, opacity: 0.95 })
+        .bindTooltip(`${out ? 'Outgoing →' : '← Incoming'} ${c.other_label} (${c.connection_type}, id ${c.id})`, { sticky: true }).addTo(g)
+      L.circleMarker([c.other_lat, c.other_lon], { renderer: groups.current.rHl, radius: 7, color: out ? '#fb923c' : '#38bdf8', weight: 3, fill: false }).addTo(g)
+      n++
+    }
+    setNote(`⇄ ${n} recorded connection(s): orange = outgoing, blue = incoming (recorded direction).`)
+  }
+  function showTrace(aid) {
+    api.assetTrace(aid).then((t) => {
+      const g = groups.current.hl
+      g.clearLayers()
+      const pts = t.path.filter((p) => p.lat != null).map((p) => [p.lat, p.lon])
+      if (pts.length > 1) L.polyline(pts, { renderer: groups.current.rHl, color: '#fde047', weight: 6, opacity: 0.9 }).bindTooltip('path from the source').addTo(g)
+      for (const x of t.downstream.assets || []) if (x.lat != null) L.circleMarker([x.lat, x.lon], { renderer: groups.current.rHl, radius: 5, color: '#e879f9', weight: 2, fill: false }).addTo(g)
+      setNote(t.source ? `⚡ ${t.hops} hops from ${t.source.label} (yellow). If this asset fails, ${t.downstream.count} assets lose supply (magenta).` : `⚡ ${t.note}`)
+    }).catch((e) => setNote(e.message))
+  }
+  function startMeasure(aid) { measureFrom.current = aid; setNote('📏 Now click the second asset on the map.') }
+
+  // drag marker for repositioning the selected asset
+  useEffect(() => {
+    const m = map.current
+    if (dragMk.current) { m.removeLayer(dragMk.current); dragMk.current = null }
+    if (!dragging || !selAsset) return
+    const it = idx.current.asset[selAsset]
+    const start = it?.ll || (cmp?.after) || m.getCenter()
+    const mk = L.marker(start, { draggable: true, icon: dragIcon, zIndexOffset: 3000, autoPan: true }).addTo(m)
+      .bindTooltip('drag me to the correct position', { direction: 'top', offset: [0, -12] })
+    mk.on('drag', (e) => setCursor([e.latlng.lat, e.latlng.lng]))
+    mk.on('dragend', () => { const p = mk.getLatLng(); setDragLL([p.lat, p.lng]) })
+    dragMk.current = mk
+    return () => { if (dragMk.current) { m.removeLayer(dragMk.current); dragMk.current = null } }
+  }, [dragging, selAsset])
+
+  // before / after comparison of a (proposed or saved) move
+  useEffect(() => {
+    const g = groups.current.cmp
+    if (!g) return
+    g.clearLayers()
+    if (!cmp?.after) return
+    const { before, after } = cmp
+    if (before && before[0] != null) {
+      L.circleMarker(before, { renderer: groups.current.rHl, radius: 9, color: '#94a3b8', weight: 2, dashArray: '3 3', fill: true, fillOpacity: 0.15 })
+        .bindTooltip('before', { permanent: true, direction: 'left', className: 'gis-meas' }).addTo(g)
+      L.polyline([before, after], { renderer: groups.current.rHl, color: '#fde047', weight: 2, dashArray: '5 5' }).addTo(g)
+    }
+    L.marker(after, { icon: afterIcon, interactive: false }).bindTooltip(cmp.proposed ? 'proposed' : 'after', { permanent: true, direction: 'right', className: 'gis-meas' }).addTo(g)
+    if (map.current && !map.current.getBounds().contains(after)) map.current.flyTo(after, Math.max(map.current.getZoom(), 17))
+  }, [cmp])
+
+  async function runAnalysis(type, kind, id, show) {
+    const m = map.current
+    if (ana) for (const l of ana.layers) m.removeLayer(l.group)
+    if (!type) { setAna(null); return }
+    if (!kind) {
+      const fsel = sel?.key?.startsWith('f:') ? Number(sel.key.slice(2)) : null
+      kind = anaScope === 'feeder' && fsel ? 'feeder' : sid ? 'substation' : 'all'
+      id = kind === 'feeder' ? fsel : kind === 'substation' ? sid : null
+    }
+    setAnaBusy(true); setErr(null)
+    try {
+      const d = type === 'connectivity' ? await api.connectivity(kind, id) : type === 'validation' ? await api.validation(kind, id) : await api.gis(type, kind, id)
+      const layers = buildLayers(type, d, groups.current.rPts, (item) => {      // same canvas as the poles: both stay clickable
+        if (item.suggestion && item.asset_id) { setSelAsset(item.asset_id); setDragLL(item.suggested); return }
+        const it = idx.current.asset[item.asset_id]
+        if (it) select(it.key, it.info, it.ll, it.layer, 18); else if (item.asset_id) setSelAsset(item.asset_id)
+      })
+      const on = {}
+      for (const l of layers) { on[l.key] = true; l.group.addTo(m) }
+      setAnaOn(on)
+      setAna({ type, kind, id, data: d, layers })
+    } catch (e) { setErr(e.message) } finally { setAnaBusy(false) }
+  }
+  const toggleAna = (k) => {
+    const l = ana?.layers.find((x) => x.key === k)
+    if (!l) return
+    const m = map.current
+    if (anaOn[k]) m.removeLayer(l.group); else l.group.addTo(m)
+    setAnaOn({ ...anaOn, [k]: !anaOn[k] })
+  }
+  const user = session.user()
 
   const st = data?.stats
   const tt = hier?.totals
@@ -456,14 +626,44 @@ export default function GisMap({ request, active }) {
               <Swatch shape={shape} color={col} />{lab}{counts[k] != null && <small>{fmt(counts[k])}</small>}</label>
           ))}
           <div className="gl-h">Base map</div>
-          <label className={`gl ${tst?.vector?.available ? '' : 'dis'}`}><input type="radio" disabled={!tst?.vector?.available} checked={base === 'vector'} onChange={() => setBase('vector')} />
-            Streets (offline vector){tst?.vector?.available && <small>{tst.vector.size_mb} MB</small>}</label>
+          <label className={`gl ${tst?.vector?.available ? '' : 'dis'}`}><input type="radio" disabled={!tst?.vector?.available} checked={base === 'streets'} onChange={() => setBase('streets')} />
+            Streets — dark (MapLibre, offline){tst?.vector?.available && <small>{tst.vector.size_mb} MB</small>}</label>
+          <label className={`gl ${tst?.vector?.available ? '' : 'dis'}`}><input type="radio" disabled={!tst?.vector?.available} checked={base === 'light'} onChange={() => setBase('light')} />
+            Streets — light (MapLibre, offline)</label>
           {tst?.raster?.available && <label className="gl"><input type="radio" checked={base === 'raster'} onChange={() => setBase('raster')} />Raster tiles (local)</label>}
           <label className="gl"><input type="radio" checked={base === 'blank'} onChange={() => setBase('blank')} />Plain grid</label>
           {tst && !tst.vector.available && <div className="gl-note">No offline street map installed yet. Run <code>tools/download_offline_map.sh</code> once while online; the network itself is always drawn from the database.</div>}
+          <div className="gl-h">Analysis overlay</div>
+          <div className="ap-row">
+            <select className="inp" value={ana?.type || ''} onChange={(e) => runAnalysis(e.target.value || null)}>
+              <option value="">— none —</option>{ANALYSES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+            </select>
+          </div>
+          <label className="gl"><input type="radio" checked={anaScope === 'substation'} onChange={() => setAnaScope('substation')} />this substation</label>
+          <label className="gl"><input type="radio" checked={anaScope === 'feeder'} onChange={() => setAnaScope('feeder')} />selected feeder</label>
+          {anaBusy && <div className="gl-note">analysing…</div>}
+          {ana && <>
+            <div className="gl-note">{ana.kind === 'all' ? 'whole network' : `${ana.kind} #${ana.id}`}: {summaryOf(ana.type, ana.data)}{ana.stale ? ' · data changed — re-run' : ''}</div>
+            {ana.layers.map((l) => (
+              <label key={l.key} className={`gl ${l.count ? '' : 'dis'}`}><input type="checkbox" checked={!!anaOn[l.key]} onChange={() => toggleAna(l.key)} />
+                <Swatch shape={l.shape} color={l.color} />{l.label}<small title={l.basis}>{fmt(l.count)} · {l.basis === 'gis' ? 'GIS' : l.basis.startsWith('database') ? 'DB' : l.basis}</small></label>))}
+            <div className="ap-row"><a onClick={() => runAnalysis(ana.type, ana.kind, ana.id)}>re-run</a>
+              {['trees', 'proximity', 'anomalies'].includes(ana.type) && <a href={`/api/analysis/gis/report?topic=${ana.type}&kind=${ana.kind}${ana.id ? `&id=${ana.id}` : ''}&format=xlsx`}>⬇ report</a>}
+              <a onClick={() => runAnalysis(null)}>clear</a></div>
+          </>}
           {base === 'raster' && tileMiss > 0 && <div className="gl-note">Some raster tiles are not available locally.</div>}
         </div>
-        {sel && (
+        {selAsset && (
+          <div className="gis-sel wide">
+            <AssetPanel assetId={selAsset} dragging={dragging} dragLL={dragLL} feeders={data?.feeders}
+              onDrag={(v) => { setDragging(v); if (!v) setDragLL(null) }}
+              onPropose={(mp) => setCmp(mp ? { ...mp, proposed: true } : null)}
+              onHighlight={highlight} onTrace={showTrace} onMeasure={startMeasure}
+              onFocus={(id) => { const it = idx.current.asset[id]; if (it) select(it.key, it.info, it.ll, it.layer, 18); else setSelAsset(id) }}
+              onClose={() => { setSelAsset(null); setSel(null); setDragging(false); setDragLL(null); groups.current.hl.clearLayers(); setNote(null) }} />
+          </div>
+        )}
+        {sel && !selAsset && (
           <div className="gis-sel">
             <div className="gp-t">{sel.info.type}</div>
             <b>{sel.info.title}</b>
@@ -473,6 +673,15 @@ export default function GisMap({ request, active }) {
         )}
         {err && <div className="d-msg err">{err}</div>}
         {cursor && <div className="gis-xy">{cursor[0].toFixed(6)}, {cursor[1].toFixed(6)}</div>}
+        {(note || cmp) && (
+          <div className="gis-note">
+            {note && <div>{note}</div>}
+            {cmp?.after && <div>{cmp.proposed ? 'Proposed' : 'Saved'} position {cmp.after[0].toFixed(7)}, {cmp.after[1].toFixed(7)}
+              {cmp.before?.[0] != null && <> (before {Number(cmp.before[0]).toFixed(7)}, {Number(cmp.before[1]).toFixed(7)}{cmp.distance_m != null ? ` — ${cmp.distance_m} m` : ''})</>}</div>}
+            <a onClick={() => { setNote(null); setCmp(null); groups.current.hl.clearLayers() }}>clear</a>
+          </div>
+        )}
+        {!user && selAsset && <div className="gis-hint">Sign in (top right) as an Editor to change data.</div>}
       </div>
     </div>
   )

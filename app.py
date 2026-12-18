@@ -10,6 +10,7 @@ import threading
 
 from flask import Flask, request, jsonify
 from sqlalchemy import create_engine
+from sqlalchemy.engine import URL
 
 from nl2sql import NL2SQL, SUGGESTIONS
 
@@ -96,7 +97,17 @@ class MapNL2SQL(NL2SQL):
 
 
 app = Flask(__name__)
-bot = MapNL2SQL(create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True))
+def _database_url():
+    """DATABASE_URL if set, otherwise the read-only login from .env (same as run.sh uses)."""
+    if os.environ.get("DATABASE_URL"):
+        return os.environ["DATABASE_URL"]
+    from backend import config  # loads .env
+    return URL.create("postgresql+psycopg2", username=config.RO_USER, password=config.RO_PASSWORD,
+                      host=config.DB_HOST, port=int(config.DB_PORT), database=config.DB_NAME)
+
+
+bot = MapNL2SQL(create_engine(_database_url(), pool_pre_ping=True,
+                              connect_args={"options": "-c default_transaction_read_only=on"}))
 lock = threading.Lock()
 
 

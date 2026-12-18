@@ -5,6 +5,8 @@ import Chat from './Chat.jsx'
 import NetworkDiagram from './NetworkDiagram.jsx'
 import GisMap from './GisMap.jsx'
 import HierarchyView from './HierarchyView.jsx'
+import Changes from './Changes.jsx'
+import Login from './Login.jsx'
 
 const TABS = [
   ['chat', '💬', 'Assistant'],
@@ -12,6 +14,7 @@ const TABS = [
   ['map', '🗺️', 'GIS Map'],
   ['hierarchy', '🌳', 'Hierarchy'],
   ['dashboard', '📊', 'Dashboard'],
+  ['changes', '🕘', 'Changes & Undo'],
 ]
 
 class Boundary extends React.Component {
@@ -54,19 +57,20 @@ export default function App() {
         <div className="side-foot">
           <div>Mode: <b>{health?.mode === 'llm' ? 'AI (Claude + tools)' : health?.mode === 'rules + local LLM' ? 'Rules + local LLM' : 'Rule engine'}</b></div>
           {health?.llm?.model && <div className="muted">Local model: {health.llm.model} {health.llm.ready ? '✓' : '(not running)'}</div>}
-          <div className="muted">DB: {health?.db_name || '–'} · read-only</div>
+          <div className="muted">DB: {health?.db_name || '–'} · {health?.editing?.enabled ? `audited editing on (${health.editing.changes_logged} changes logged)` : 'read-only'}</div>
         </div>
       </aside>
       <div className="main">
         <header className="topbar">
           <div className="crumbs">MSEDCL / {TABS.find((t) => t[0] === tab)[2]}</div>
-          <span className={`pill ${ok ? 'live' : 'off'}`}><i />{ok ? 'LIVE' : 'OFFLINE'}</span>
+          <div className="row-gap"><Login /><span className={`pill ${ok ? 'live' : 'off'}`}><i />{ok ? 'LIVE' : 'OFFLINE'}</span></div>
         </header>
         <main className="content">
           <div className={`fill pane ${tab !== 'chat' ? 'off' : ''}`}><Boundary><Chat onDiagram={openDiagram} onMap={openMap} onHierarchy={openHier} /></Boundary></div>
           <div className={`fill pane ${tab !== 'diagram' ? 'off' : ''}`}><Boundary><NetworkDiagram request={diagram} active={tab === 'diagram'} /></Boundary></div>
           <div className={`fill pane ${tab !== 'map' ? 'off' : ''}`}><Boundary><GisMap request={mapReq} active={tab === 'map'} /></Boundary></div>
           <div className={`fill pane scroll ${tab !== 'hierarchy' ? 'off' : ''}`}><Boundary><HierarchyView request={hierReq} onMap={openMap} /></Boundary></div>
+          <div className={`fill pane scroll ${tab !== 'changes' ? 'off' : ''}`}><Boundary><Changes active={tab === 'changes'} onMap={openMap} /></Boundary></div>
           <div className={`fill pane scroll ${tab !== 'dashboard' ? 'off' : ''}`}><Boundary><Dashboard onOpen={(id, name) => openDiagram({ substation_id: id, name })} onMap={openMap} /></Boundary></div>
         </main>
       </div>

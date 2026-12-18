@@ -17,3 +17,6 @@ httpx>=0.27
 pytest>=8
 openpyxl>=3.1
 reportlab>=4
+# offline base map tools (tools/extract_basemap.py, tools/import_gis_layer.py)
+pmtiles>=3.4
+mapbox-vector-tile>=2.0

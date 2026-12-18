@@ -5,14 +5,14 @@ Run:  venv/bin/uvicorn backend.main:app --port 8000
 import logging
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import assistant, config, db, geo, hierarchy, local_llm, network as net, reports, tiles
+from . import api_edit, assistant, auth, config, db, geo, hierarchy, local_llm, network as net, reports, tiles, writedb
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("msedcl")
@@ -22,7 +22,7 @@ app.add_middleware(GZipMiddleware, minimum_size=2048)          # map payloads sh
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:8000", "http://127.0.0.1:8000"],
-    allow_methods=["GET", "POST"], allow_headers=["Content-Type"],
+    allow_methods=["GET", "POST"], allow_headers=["Content-Type", "Authorization"],
 )
 
 
@@ -49,12 +49,15 @@ def health():
     llm = local_llm.status() if config.LLM_PROVIDER == "ollama" else {"provider": config.LLM_PROVIDER, "ready": config.LLM_ENABLED}
     mode = "llm" if config.LLM_ENABLED else ("rules + local LLM" if llm.get("ready") else "rules")
     return {"status": "ok" if ok else "degraded", "database": "connected" if ok else "unreachable", "db_name": config.DB_NAME,
-            "mode": mode, "llm": llm, "tiles": tiles.status()}      # no credentials
+            "mode": mode, "llm": llm, "tiles": tiles.status(), "editing": writedb.ready()}      # no credentials
 
 
 @app.post("/api/chat")
-def chat(body: ChatIn):
-    return assistant.answer(body.message, body.session_id)
+def chat(body: ChatIn, user: dict = Depends(auth.current_user)):
+    return assistant.answer(body.message, body.session_id, user)
+
+
+app.include_router(api_edit.router)
 
 
 def _filters(region, zone, circle, division, sub_division, bu, substation, feeder):
@@ -185,6 +188,14 @@ def basemap_pmtiles():
     if not f.is_file():
         raise HTTPException(404, "No offline base map yet - run tools/download_offline_map.sh once.")
     return FileResponse(f, media_type="application/octet-stream")      # Starlette answers Range requests
+
+
+@app.get("/tiles/assets/{rel:path}")
+def basemap_asset(rel: str):
+    f, mime = tiles.asset_path(rel)
+    if not f:
+        raise HTTPException(404, "Not available offline - run tools/download_offline_map.sh once.")
+    return FileResponse(f, media_type=mime, headers={"Cache-Control": "public, max-age=604800"})
 
 
 @app.get("/tiles/{layer}/{z}/{x}/{y}.png")

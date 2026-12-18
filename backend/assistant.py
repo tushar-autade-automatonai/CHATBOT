@@ -941,7 +941,9 @@ def _tables_of(stmts):
     return seen
 
 
-def answer(message: str, session_id: str | None = None):
+def answer(message: str, session_id: str | None = None, user: dict | None = None):
+    from . import auth, commands
+    user = user or dict(auth.ANON)
     sid, session = get_session(session_id)
     message = (message or "").strip()[:1000]
     lang = detect_language(message)
@@ -962,7 +964,16 @@ def answer(message: str, session_id: str | None = None):
                           "deliberately blocked. I only answer questions about the electrical network (substations, feeders, DTCs, poles, connections)."}
 
     text = None
-    if config.LLM_ENABLED:
+    # edits (preview -> confirm), undo/redo/history and network/GIS analysis commands
+    try:
+        text = commands.handle(message, session, user, out)
+    except Exception as e:
+        log.exception("command error")
+        out.clear()
+        text = f"I hit an error while running that command: {str(getattr(e, 'orig', e)).splitlines()[0][:200]}. Nothing was changed."
+    if text is not None:
+        mode = "command"
+    if text is None and config.LLM_ENABLED:
         try:
             text = llm_answer(message, session, out)
             mode = "llm"
@@ -1014,4 +1025,5 @@ def answer(message: str, session_id: str | None = None):
     session["history"] = session["history"][-12:]
     return {"session_id": sid, "language": lang, "mode": mode, "answer": text, "table": out.get("table"),
             "diagram": out.get("diagram"), "map": out.get("map"), "hierarchy": out.get("hierarchy"), "sql": seen[-6:], "tables": _tables_of(seen[-6:]),
+            "pending": out.get("pending"), "refresh": out.get("refresh", False), "user": {k: user.get(k) for k in ("username", "role", "authenticated")},
             "context": {k: v for k, v in session["ctx"].items() if k in ("substation", "feeder", "dtc")}}

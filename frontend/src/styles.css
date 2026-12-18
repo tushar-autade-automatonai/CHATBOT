@@ -174,3 +174,39 @@ a{color:var(--blue);cursor:pointer}
 .gsw.dash{height:0;width:16px;border-top:3px dashed;background:transparent}
 .gsw.dia{width:9px;height:9px;margin:0 1px;transform:rotate(45deg);border:1px solid #fff}
 .gis-eq{width:10px;height:10px;margin:1px;background:#06b6d4;border:1.5px solid #fff;transform:rotate(45deg);box-shadow:0 1px 3px rgba(0,0,0,.6)}
+/* ---- editing, undo/redo, analysis (v3) */
+.row-gap{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.small{font-size:11.5px}
+.inp{background:var(--bg);border:1px solid var(--border);color:var(--text);padding:6px 9px;border-radius:6px;font-size:12.5px;font-family:var(--sans);outline:none;min-width:0}.inp:focus{border-color:var(--blue)}
+.btn.ok{background:var(--green);margin:0}.btn.sm.on{border-color:var(--amber);color:var(--amber)}.btn:disabled{opacity:.5;cursor:default}
+.login{display:flex;gap:8px;align-items:center;font-size:12px;position:relative}.login a{font-size:12px}
+.role{font-family:var(--mono);font-size:10.5px;padding:3px 8px;border-radius:999px;border:1px solid}.r-viewer{color:var(--muted);border-color:var(--border)}.r-editor{color:var(--amber);border-color:rgba(245,158,11,.5)}.r-admin{color:var(--red);border-color:rgba(239,68,68,.5)}
+.login-box{position:absolute;top:30px;right:0;z-index:2000;background:var(--card);border:1px solid var(--border);border-radius:9px;padding:12px;display:flex;flex-direction:column;gap:8px;width:230px;box-shadow:0 10px 30px rgba(0,0,0,.5)}
+.login-box input{background:var(--bg);border:1px solid var(--border);color:var(--text);padding:8px 10px;border-radius:6px}.login-box .btn{margin:0}
+.pv{margin-top:10px;border:1px solid rgba(245,158,11,.5);border-radius:9px;padding:10px 12px;background:rgba(245,158,11,.05)}.pv.saved{border-color:rgba(16,185,129,.55);background:rgba(16,185,129,.06)}.pv.cancelled{opacity:.6}
+.pv-h{font-weight:600;font-size:13px}.pv-tag{font-family:var(--mono);font-size:9.5px;letter-spacing:1px;color:var(--amber);margin-right:8px}.pv.saved .pv-tag{color:var(--green)}
+.pv-meta{font-size:11.5px;color:var(--muted);margin:3px 0 6px}.pv-warn{font-size:12px;color:#fcd34d;margin:3px 0}.pv-blocked{margin-top:8px;color:#fcd34d}
+.pv-tbl{max-height:220px;overflow:auto;margin:6px 0;border:1px solid var(--border);border-radius:6px}.pv-tbl table,.chg-t,.kv{border-collapse:collapse;width:100%;font-size:11.5px}
+.pv-tbl th,.chg-t th,.kv th{text-align:left;color:var(--muted);font-weight:600;padding:4px 8px;background:var(--sidebar);position:sticky;top:0}
+.pv-tbl td,.chg-t td{padding:3px 8px;border-top:1px solid var(--border);font-family:var(--mono);word-break:break-all;max-width:260px}
+td.old{color:#fca5a5;text-decoration:line-through;text-decoration-color:rgba(252,165,165,.5)}td.new{color:#86efac}
+.pv-act{display:flex;gap:8px;align-items:center;margin-top:8px}.pv-lock{font-size:12px;color:#fcd34d}.pv-err{color:#fca5a5;font-size:12px;margin-top:6px}.pv-ok{color:#86efac;font-size:12px;margin-top:6px}
+.tbl-x{float:right}
+.chg-list{padding:6px 12px 12px}.chg{border:1px solid var(--border);border-radius:8px;margin:6px 0;background:var(--card2)}.chg.undone{opacity:.72}
+.chg-h{display:flex;gap:10px;align-items:center;padding:7px 10px;cursor:pointer;flex-wrap:wrap}.chg-h code{font-family:var(--mono);color:var(--blue)}.chg-s{flex:1;min-width:200px}
+.chg-a{display:flex;gap:6px}.chg-b{padding:4px 10px 10px;border-top:1px solid var(--border)}.chg-b .muted{margin:4px 0}
+.st{font-family:var(--mono);font-size:10px;padding:2px 7px;border-radius:999px;text-transform:uppercase}.st-applied{background:rgba(16,185,129,.15);color:#6ee7b7}.st-undone{background:rgba(148,163,184,.15);color:#cbd5e1}
+.gis-sel.wide{max-width:430px;width:430px;max-height:calc(100% - 60px);bottom:34px;padding:0;overflow:hidden;display:flex;flex-direction:column}
+.ap{display:flex;flex-direction:column;min-height:0;font-size:12px}.ap-h{display:flex;justify-content:space-between;gap:8px;padding:9px 12px;border-bottom:1px solid var(--border)}.ap-h b{word-break:break-all}
+.ap-tabs{display:flex;gap:2px;padding:4px 8px;border-bottom:1px solid var(--border)}.ap-tabs a{padding:4px 8px;border-radius:5px;color:var(--muted);text-transform:capitalize}.ap-tabs a.on{background:rgba(29,161,242,.14);color:var(--blue)}
+.ap-b{padding:8px 12px;overflow:auto;min-height:0;max-height:52vh}.ap-b h5{margin:10px 0 4px;font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.8px}
+.kv td{padding:2px 8px 2px 0;vertical-align:top;border-top:1px solid rgba(18,48,79,.6);word-break:break-word}.kv td:first-child{color:var(--muted);white-space:nowrap;width:40%}
+.kv tr.del{opacity:.45}.kv td.out{color:#fb923c;white-space:nowrap}.kv td.in{color:#38bdf8;white-space:nowrap}
+.ap-btns{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}.ap-row{display:flex;gap:6px;margin:5px 0;align-items:center;flex-wrap:wrap}.ap-row .inp{flex:1}
+.gis-drag{width:26px;height:26px;border-radius:50%;background:#fde047;color:#111;display:grid;place-items:center;font-weight:800;box-shadow:0 0 0 3px rgba(253,224,71,.35);cursor:grab}
+.gis-after{width:16px;height:16px;border-radius:50%;background:#22c55e;border:3px solid #fff;box-shadow:0 0 0 3px rgba(34,197,94,.45)}
+.gis-meas{background:rgba(8,22,42,.92)!important;color:#fde047!important;border:1px solid rgba(253,224,71,.5)!important;font-size:11px;padding:1px 6px!important}
+.gis-note{position:absolute;z-index:500;left:50%;transform:translateX(-50%);top:10px;background:rgba(8,22,42,.95);border:1px solid rgba(253,224,71,.5);border-radius:8px;padding:7px 12px;font-size:12px;max-width:60%}
+.gis-hint{position:absolute;z-index:500;right:10px;bottom:34px;font-size:11.5px;color:#fcd34d;background:rgba(8,22,42,.9);padding:5px 9px;border-radius:6px}
+.gis-layers{max-height:calc(100% - 20px);overflow:auto}.gl.dis{opacity:.45}
+.maplibregl-canvas{outline:none}.leaflet-gl-layer{z-index:1}
+.leaflet-gSel-pane canvas,.leaflet-gSel-pane svg{pointer-events:none!important}.leaflet-gHl-pane svg{pointer-events:none}.leaflet-gHl-pane svg path.leaflet-interactive{pointer-events:auto}

@@ -274,8 +274,10 @@ def search(q: str, limit: int = 8):
                                    COALESCE(CASE WHEN m.is_delete = 0 THEN m.feeder_id END, s.feeder_id) AS feeder_id, a.latitude AS lat, a.longitude AS lon
                             FROM pole_asset p JOIN assets a ON a.id = p.asset_id AND a."isDelete" IS NOT TRUE
                             JOIN sites s ON s.id = p.site_id AND s."isDelete" IS NOT TRUE LEFT JOIN distribution_transformer_master m ON m.id = s.dtc_id
-                            WHERE p.nin ILIKE :l OR p.painted_pole_number ILIKE :p ORDER BY p.nin LIMIT :n""", {"l": like, "p": pre, "n": limit}):
-        out.append({"type": "pole", "id": r["asset_id"], "label": r["nin"] or r["pole_no"], "sub": f"{r['kind']} pole" + (f" · no. {r['pole_no']}" if r["pole_no"] else ""),
+                            WHERE p.nin ILIKE :l OR p.painted_pole_number ILIKE :p OR p.pole_number_id ILIKE :l OR p.pole_number = :q
+                               OR a.id::text = :q
+                            ORDER BY (a.id::text = :q) DESC, p.nin LIMIT :n""", {"l": like, "p": pre, "q": q, "n": limit}):
+        out.append({"type": "pole", "id": r["asset_id"], "label": r["nin"] or r["pole_no"], "sub": f"{r['kind']} pole · asset {r['asset_id']}" + (f" · no. {r['pole_no']}" if r["pole_no"] else ""),
                     "substation_id": r["substation_id"], "feeder_id": r["feeder_id"], "dtc_id": r["dtc_id"],
                     "lat": float(r["lat"]) if r["lat"] is not None else None, "lon": float(r["lon"]) if r["lon"] is not None else None})
     return out

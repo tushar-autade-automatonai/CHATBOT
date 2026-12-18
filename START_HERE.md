@@ -311,22 +311,21 @@ See **README.md** Security section for details.
 
 ## 🚀 Deployment Options
 
-### Local Development
+### Main application (map, chat, editing, undo/redo) - use this
 ```bash
-python app.py
+./run.sh          # opens http://127.0.0.1:8000
 ```
 
-### Production (Gunicorn)
+### Older chat-only page (app.py, port 5000)
+Reads the database settings from `.env` (read-only login); `DATABASE_URL` overrides them.
 ```bash
-pip install gunicorn
-gunicorn -w 4 -b 0.0.0.0:5000 app:app
+python app.py                                   # development
+gunicorn -w 4 -b 127.0.0.1:5000 app:app         # several workers
 ```
 
 ### Docker
-```bash
-docker build -t msedcl-chatbot .
-docker run -p 5000:5000 --env-file .env msedcl-chatbot
-```
+There is no Dockerfile in this project. The app expects PostgreSQL (port 5434)
+and Ollama to run on the same machine, so run it with `./run.sh` instead.
 
 ### Cloud Platforms
 - AWS EC2

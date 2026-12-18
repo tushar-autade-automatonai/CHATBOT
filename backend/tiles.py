@@ -114,6 +114,19 @@ def status():
         "raster": {"available": raster_n > 0 or (d / "raster.mbtiles").is_file() or bool(config.TILE_ONLINE_FETCH and config.TILE_UPSTREAM_URL),
                    "cached_tiles": raster_n, "mbtiles": (d / "raster.mbtiles").is_file(),
                    "online_fetch": bool(config.TILE_ONLINE_FETCH and config.TILE_UPSTREAM_URL)},
+        "maplibre_assets": (d / "assets" / "fonts").is_dir() and (d / "assets" / "sprites").is_dir(),
         "dir": str(d),
-        "help": "Run tools/download_offline_map.sh once (needs internet) to create data/tiles/basemap.pmtiles.",
+        "help": "Run tools/download_offline_map.sh once (needs internet) to create data/tiles/basemap.pmtiles and its fonts/sprites.",
     }
+
+
+_ASSET_TYPES = {".pbf": "application/x-protobuf", ".json": "application/json", ".png": "image/png"}
+
+
+def asset_path(rel: str):
+    """A file under data/tiles/assets (MapLibre fonts / sprites), or None. Never leaves that folder."""
+    base = (tile_dir() / "assets").resolve()
+    f = (base / rel).resolve()
+    if base not in f.parents or not f.is_file() or f.suffix not in _ASSET_TYPES:
+        return None, None
+    return f, _ASSET_TYPES[f.suffix]

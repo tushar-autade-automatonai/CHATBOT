@@ -10,8 +10,12 @@
   },
   "dependencies": {
     "@dagrejs/dagre": "^1.1.4",
+    "@maplibre/maplibre-gl-leaflet": "^0.1.4",
+    "@protomaps/basemaps": "^5.7.2",
     "@xyflow/react": "^12.3.5",
     "leaflet": "^1.9.4",
+    "maplibre-gl": "^5.24.2",
+    "pmtiles": "^4.5.0",
     "protomaps-leaflet": "^5.1.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
