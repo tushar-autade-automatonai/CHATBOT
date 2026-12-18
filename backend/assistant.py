@@ -14,7 +14,7 @@ import re
 import uuid
 from cachetools import TTLCache
 
-from . import config, db, geo, hierarchy, llm, local_llm, network as net, schema_ctx, sqlguard
+from . import config, db, geo, hierarchy, llm, local_llm, network as net, schema_ctx, spelling, sqlguard
 
 log = logging.getLogger("msedcl.assistant")
 
@@ -208,7 +208,8 @@ def build_system():
 
 def llm_answer(message: str, session: dict, out: dict):
     """Run the tool-using agent. Raises on infrastructure problems so the caller can fall back to rules."""
-    ctx = session["ctx"]
+    follow = bool(FOLLOW_UP.search(message))
+    ctx = session["ctx"] if follow else {}
     hint = ""
     if ctx:
         hint = "\n\nCONTEXT (entities from earlier in this conversation): " + json.dumps(
@@ -259,7 +260,7 @@ def llm_answer(message: str, session: dict, out: dict):
             return {"columns": schema_ctx.describe_table(args.get("table", ""))}
         return {"error": f"unknown tool {name}"}
 
-    msgs = session["history"][-8:] + [{"role": "user", "content": message + hint}]
+    msgs = (session["history"][-8:] if follow else []) + [{"role": "user", "content": message + hint}]
     text = llm.run_agent(build_system(), TOOLS, msgs, exec_tool)
     if called["n"] == 0 and re.search(r"\d", text):
         raise RuntimeError("LLM answered with numbers without querying the database")   # anti-fabrication guard
@@ -276,15 +277,27 @@ def _kinds_in(text: str):
     }
 
 
+REQ_LEADS = {"show", "list", "all", "the", "of", "many", "count", "give", "me", "find", "total", "number", "which", "each", "every",
+             "ht", "lt", "connected", "get", "display", "any", "are", "is", "what", "how", "a", "an", "no", "my", "these", "those", "and"}
+NARROW_WORD = {"dtc": r"\b(?:dtc|transformer)\b", "feeder": r"\bfeeder\b", "substation": r"\b(?:sub[- ]?station|s/s)\b"}
+FOLLOW_UP = re.compile(r"\b(this|that|these|those|same|its|their|above|previous|selected|current)\b|^\s*(and|also|what about|how about)\b", re.I)
+
+
 def find_scope(text: str, ctx: dict):
     """Most specific named entity in the message: dtc > feeder > substation. Falls back to conversation context."""
     found = {}
     order = ["dtc", "feeder", "substation"]
     # "<requested> in/of/under <scope>": the requested kind cannot be the scope, e.g. "feeders in X" -> X is a substation,
     # "dtcs in X" -> X is a feeder or substation
-    req = re.search(r"\b(feeders?|dtcs?|poles?)\s+(?:in|of|under|for|from|on|at)\b", text)
+    # ... but only when the noun is the thing asked for ("dtcs in X", "show feeder in X"), not the end of a name ("water works feeder in X")
+    req = None                                   # the requested noun: "feeder", "dtc" or "pole" (singular or plural)
+    for m in re.finditer(r"(?:^|(\S+)\s+)(feeders|dtcs|poles|feeder|dtc|pole)\s+(?:in|of|under|for|from|on|at)\b", text):
+        prev = (m.group(1) or "").lower()
+        if m.group(2).endswith("s") or not prev or prev in REQ_LEADS:
+            req = m.group(2)
+            break
     allowed = {"feeder": ["substation"], "dtc": ["feeder", "substation"], "pole": ["dtc", "feeder", "substation"]}[
-        "feeder" if req and req.group(1).startswith("feeder") else "dtc" if req and req.group(1).startswith("dtc") else "pole"] if req else None
+        "feeder" if req.startswith("feeder") else "dtc" if req.startswith("dtc") else "pole"] if req else None
     tail = re.search(r"\b(dtcs?|transformer|feeders?|sub[- ]?stations?|s/s)\W*$", text)   # "dtc in <name> feeder": the closing noun says what <name> is
     tail_kind = None if not tail else ("dtc" if tail.group(1).startswith(("dtc", "trans")) else "feeder" if tail.group(1).startswith("feeder") else "substation")
     if tail_kind:
@@ -303,6 +316,15 @@ def find_scope(text: str, ctx: dict):
         m = net.resolve(kind, text)
         if m and m[0]["score"] >= (0.55 if kind == hint_kind else 0.6):
             found[kind] = m
+    # "<name> feeder in <name> substation" / "<name> dtc in <name> feeder": the narrower entity named inside the wider one wins
+    for narrow, wide, col, tbl in (("dtc", "feeder", "feeder_id", "distribution_transformer_master"),
+                                   ("dtc", "substation", "sub_station_id", "distribution_transformer_master"),
+                                   ("feeder", "substation", "sub_station_id", "feeders")):
+        if (not allowed or narrow in allowed) and narrow in found and wide in found and re.search(NARROW_WORD[narrow] + r".{0,60}\b(in|of|under|from|at)\b.{0,60}" + NARROW_WORD[wide], text):
+            parents = {w["id"] for w in found[wide] if w["score"] >= 0.6}      # names overlap ("WATER WORKS" is a feeder and a substation): any good match
+            inside = [m for m in found[narrow] if db.scalar(f"SELECT {col} FROM {tbl} WHERE id = :i", {"i": m["id"]}) in parents]
+            if inside:
+                return narrow, inside[:1] if narrow != "dtc" else inside, narrow == "dtc" and len(inside) > 1
     for kind in order:
         if kind in found:
             ms = found[kind]
@@ -317,7 +339,20 @@ def find_scope(text: str, ctx: dict):
                 best = [x for x in ms if x["score"] >= ms[0]["score"] - 0.01]
                 return kind, best, len(best) > 1
             return kind, ms[:1] if not amb else ms[:5], amb
-    for kind in ("dtc", "feeder", "substation"):          # follow-up: reuse context
+    if not FOLLOW_UP.search(text):                        # each question stands on its own unless it refers back ("this feeder", "its poles")
+        return None, [], False
+    ref = re.search(r"\b(?:this|that|these|those|same|its|their|above|previous|selected|current)\s+(dtc|transformer|feeder|sub[- ]?station)", text)
+    pref = [] if not ref else ["dtc" if ref.group(1) in ("dtc", "transformer") else "feeder" if ref.group(1) == "feeder" else "substation"]
+    if pref and not ctx.get(pref[0]) and pref[0] != "dtc":        # "this feeder" after a DTC question: the DTC's own feeder / substation
+        src = ctx.get("dtc") or (ctx.get("feeder") if pref[0] == "substation" else None)
+        if src:
+            tbl = "distribution_transformer_master" if ctx.get("dtc") else "feeders"
+            col = "feeder_id" if pref[0] == "feeder" else "sub_station_id"
+            r = db.records(f"""SELECT x.id, x.name FROM {tbl} t JOIN {"feeders" if pref[0] == "feeder" else "sub_stations"} x ON x.id = t.{col}
+                               WHERE t.id = :i""", {"i": src["id"]})
+            if r:
+                return pref[0], [{"id": r[0]["id"], "name": r[0]["name"], "code": None, "from_ctx": True}], False
+    for kind in pref + ["dtc", "feeder", "substation"]:          # follow-up: reuse context, the kind named in "this feeder" first
         if ctx.get(kind):
             return kind, [{"id": ctx[kind]["id"], "name": ctx[kind]["name"], "code": None, "from_ctx": True}], False
     return None, [], False
@@ -407,8 +442,8 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
         extra = (lambda e: f", feeder {_feeder_of(e['id'])}") if kind == "dtc" else (lambda e: "")
         return t("ambiguous", lang, kind=kind) + "\n" + "\n".join(f"• **{e['name']}** (code {e.get('code')}{extra(e)}, id {e['id']})" for e in ents)
 
-    named = re.search(r"\b(?!(?:all|the|each|every|this|that|its|their|of|in|under|which|any|show|give|list|me|total|count|how|many|and|for|on|by|per|no|with|same|selected|particular|a|an|my|our|current|whole|entire|same|other|next|previous)\b)[a-z0-9][a-z0-9\-]{2,}\s+(feeder|dtc|sub[- ]?stations?)\b", text)
-    if ents and ents[0].get("from_ctx") and named:
+    named = re.search(r"\b(?!(?:all|the|each|every|this|that|its|their|of|in|under|which|any|show|give|list|me|total|count|how|many|and|for|on|by|per|no|with|same|selected|particular|a|an|my|our|current|whole|entire|same|other|next|previous|count|find|list|display|number|numbers|get|are|is|there|what|where|have|has|ht|lt|connected|outgoing|incoming)\b)[a-z0-9][a-z0-9\-]{2,}\s+(feeder|dtc|sub[- ]?stations?)\b", text)
+    if (not ents or ents[0].get("from_ctx")) and named:
         nk = "substation" if named.group(1).startswith("sub") else named.group(1)
         return _unmatched(nk, named.group(0).rsplit(None, 1)[0], ctx, lang)       # a name was typed but matched nothing
 
@@ -421,6 +456,17 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
     if not ents:
         if wants_map or wants_diagram or wants_issues or wants_hier:
             return t("need_entity", lang)
+        cat = re.search(r"\b(ht\s*(?:\+|and|&)\s*lt|ht|lt|high tension|low tension)\b", text)
+        if kinds["pole"] and cat and re.search(r"\b(how many|total|count|number of)\b", text):
+            want = {"high tension": "HT", "low tension": "LT"}.get(cat.group(1), re.sub(r"\s*(\+|and|&)\s*", "+", cat.group(1)).upper())
+            rows = db.records(f"""SELECT {net.KIND} AS kind, count(*) AS n FROM pole_asset p
+                                  JOIN assets a ON a.id = p.asset_id AND a."isDelete" IS NOT TRUE GROUP BY 1""")
+            c = {r["kind"]: r["n"] for r in rows}
+            out["table"] = _tbl(["pole kind", "poles"], [[k, c.get(k, 0)] for k in ("HT", "HT+LT", "LT", "UNSPECIFIED")])
+            extra = f" Including HT+LT poles (which carry HT too): **{c.get('HT', 0) + c.get('HT+LT', 0):,}**." if want == "HT" else \
+                    f" Including HT+LT poles (which carry LT too): **{c.get('LT', 0) + c.get('HT+LT', 0):,}**." if want == "LT" else ""
+            return (f"There are **{c.get(want, 0):,} {want} poles** in the whole database (live records)." + extra +
+                    f"\nAll poles: {sum(c.values()):,} — HT {c.get('HT', 0):,}, HT+LT {c.get('HT+LT', 0):,}, LT {c.get('LT', 0):,}, unspecified {c.get('UNSPECIFIED', 0):,}.")
         if re.search(r"\b(how many|total|count|number of|show|list)\b", text) and (kinds["substation"] or kinds["feeder"] or kinds["dtc"] or kinds["pole"]):
             r = _nl2sql(message)
             if r:
@@ -801,7 +847,6 @@ def _ctx_text(session):
     return "; ".join(parts)
 
 
-BACK_REF = re.compile(r"\b(this|that|these|those|its|it|same|there|here|above|previous|selected|the (?:feeder|dtc|substation|sub ?station))\b", re.I)
 _ID_FILTER = re.compile(r"\b(feeder_id|sub_station_id|substation_id|dtc_id|(?:feeders|sub_stations|distribution_transformer_master|f|ss|m|d)\.id)\)?\s*=\s*(\d+)", re.I)
 _CAT_WORDS = re.compile(r"\b(ht|lt|high tension|low tension|category|categories|type|types|kind|kinds)\b", re.I)
 
@@ -835,7 +880,7 @@ def local_sql_answer(message: str, session: dict, out: dict, strict: bool = Fals
     """Local model writes SQL -> sqlguard + sanity checks -> read-only execution -> answer built from the rows (one retry).
     strict=True: return None instead of an apology so the caller can fall back to the rule engine.
     Conversation context is given to the model only when the question refers back to it ("this feeder", "its poles")."""
-    use_ctx = strict or BACK_REF.search(message)
+    use_ctx = strict or FOLLOW_UP.search(message)
     ctx = _ctx_text(session) if use_ctx else ""
     ctx_ids = {v["id"] for k, v in session["ctx"].items() if k in ("substation", "feeder", "dtc") and v} if use_ctx else set()
     sql = local_llm.generate_sql(message, ctx)
@@ -941,6 +986,14 @@ def _tables_of(stmts):
     return seen
 
 
+def _fresh_data():
+    """Every question is answered from the database as it is now (field-app edits included): drop short-lived caches."""
+    from . import graph
+    net._cache.clear()
+    net._names.cache_clear()
+    graph.invalidate()
+
+
 def answer(message: str, session_id: str | None = None, user: dict | None = None):
     from . import auth, commands
     user = user or dict(auth.ANON)
@@ -963,6 +1016,8 @@ def answer(message: str, session_id: str | None = None, user: dict | None = None
                 "answer": "I can't help with that: user accounts, passwords, OTPs, login sessions, tokens and personal contact details are "
                           "deliberately blocked. I only answer questions about the electrical network (substations, feeders, DTCs, poles, connections)."}
 
+    _fresh_data()
+    message, fixes = spelling.correct(message)
     text = None
     # edits (preview -> confirm), undo/redo/history and network/GIS analysis commands
     try:
@@ -1013,6 +1068,8 @@ def answer(message: str, session_id: str | None = None, user: dict | None = None
         from nl2sql import SUGGESTIONS
         text = SUGGESTIONS + "\n• Show the complete diagram of substation 33KV PANNALALNAGAR\n• Identify orphan poles in 33KV PANNALALNAGAR"
 
+    if fixes:
+        text = "_(read as: " + ", ".join(f"{a} → {b}" for a, b in fixes) + ")_\n\n" + text
     trace = [s for s in db.get_trace() if "information_schema" not in s and "pg_class" not in s]
     if out.get("generic_sql"):
         trace.append(out["generic_sql"])

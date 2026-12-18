@@ -89,7 +89,7 @@ curl -s -X POST localhost:8000/api/edit/preview -H "Authorization: Bearer $T" -H
 
 | Method | Path | Returns |
 |---|---|---|
-| GET | `/api/analysis/connectivity?kind=&id=&top=` | `summary`, `components` (size, `has_source`, root), `cut_points` (`affected`, `affected_types`), `bridges`, `endpoints`, `junctions`, `isolated`, `duplicates`, `cross_feeder`, `no_incoming`, `reversed`, `network_breaks` |
+| GET | `/api/analysis/connectivity?kind=&id=&top=` | `summary`, `components` (size, `has_source`, root), `cut_points` (poles with 2+ recorded outgoing connections: `outgoing`, `affected` = assets downstream, `affected_types`), `bridges`, `endpoints`, `junctions`, `isolated`, `duplicates`, `cross_feeder`, `no_incoming`, `reversed`, `network_breaks` |
 | GET | `/api/analysis/trace/{asset_id}` | source, path (substation side → asset), `downstream` (assets losing supply if it fails), neighbours with direction |
 | GET | `/api/analysis/dtc/{dtc_id}/outgoing` | outgoing LT lines (first asset, poles, end poles, length, recorded direction), HT feed |
 | GET | `/api/analysis/validation?kind=&id=&sample=` | `score`, `pole_checks[]`, `dtc_checks[]` (`key`, `label`, `severity`, `count`, sample assets with `detail`), `missing_attributes[]` |

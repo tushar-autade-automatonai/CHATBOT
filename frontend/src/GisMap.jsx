@@ -159,8 +159,12 @@ export default function GisMap({ request, active }) {
   const [anaOn, setAnaOn] = useState({})
   const [anaBusy, setAnaBusy] = useState(false)
   const [anaScope, setAnaScope] = useState('substation')
+  const [poleKind, setPoleKind] = useState(null)         // HT / LT filter asked for in the chat question
   const [note, setNote] = useState(null)               // measure / trace result line
   const [reloadN, setReloadN] = useState(0)
+  const [focusDim, setFocusDim] = useState(true)       // fade the network while an analysis is shown, so its highlights stand out
+  const dim = focusDim && !!ana && Object.values(anaOn).some(Boolean)
+  const F = dim ? 0.18 : 1
 
   // ---- map instance, panes (lines under points), base layer
   useEffect(() => {
@@ -255,11 +259,15 @@ export default function GisMap({ request, active }) {
   // ---- chat / dashboard request -> scope + focus
   useEffect(() => {
     if (!request) return
+    // a new question replaces what the previous one highlighted
+    groups.current.hl?.clearLayers(); setNote(null)
+    if (!request.compare?.after) setCmp(null)
+    if (ana && (!request.analysis || ['trace', 'compare'].includes(request.analysis.type))) runAnalysis(null)
     if (request.compare?.after) setCmp({ ...request.compare, proposed: false })
     if (request.analysis && request.analysis.type !== 'trace' && request.analysis.type !== 'compare') {
       const a = request.analysis
       const type = a.type === 'gis' ? (a.show || 'trees') : a.type
-      if (ANALYSES.some(([k]) => k === type)) runAnalysis(type, a.kind, a.id, a.show)
+      if (ANALYSES.some(([k]) => k === type)) runAnalysis(type, a.kind, a.id, a.show, a.pole_kind || null)
     }
     if (request.analysis?.type === 'trace' && request.analysis.asset_id) setTimeout(() => showTrace(request.analysis.asset_id), 900)
     if (!request.substation_id && request.focus_asset_id) {            // from the history list: find the asset's substation
@@ -335,7 +343,7 @@ export default function GisMap({ request, active }) {
       const info = { type: 'DTC (distribution transformer)', title: d.name, rows: [['DTC code', d.code], ['NIN', d.nin], ['Feeder', names.f[d.feeder_id]],
         ['Fed by HT pole', d.fed_by.map((a) => label[a]?.replace(/^.*pole /, '')).join(', ') || 'no recorded connection'],
         ['LT poles', fmt(data.poles.filter((p) => p.dtc_id === d.id && p.kind !== 'HT').length)], ['Latitude', d.lat], ['Longitude', d.lon]] }
-      const mk = L.marker([d.lat, d.lon], { icon: dtcIcon, zIndexOffset: 500 }).bindPopup(popupHtml(info))
+      const mk = L.marker([d.lat, d.lon], { icon: dtcIcon, zIndexOffset: 500, opacity: dim ? 0.25 : 1 }).bindPopup(popupHtml(info))
       mk.on('click', () => select(`dtc:${d.id}`, info, [d.lat, d.lon]))
       mk.addTo(G.dtc)
       idx.current.dtc[d.id] = d.asset_id
@@ -347,8 +355,8 @@ export default function GisMap({ request, active }) {
       const info = { type: e.type, title: e.nin || `asset #${e.asset_id}`, rows: [['Asset type', e.type_code], ['NIN', e.nin],
         ['Feeder', names.f[e.feeder_id] || 'not recorded'], ['Latitude', e.lat], ['Longitude', e.lon]] }
       const mk = (e.type_code === 'POLE'                 // dummy pole asset = cable route point: small dot
-        ? L.circleMarker([e.lat, e.lon], { renderer: G.rPts, radius: 2.8, color: '#0b1220', weight: 1, fillColor: SYM.equip, fillOpacity: 1 })
-        : L.marker([e.lat, e.lon], { icon: eqIcon, zIndexOffset: 300 })).bindPopup(popupHtml(info))
+        ? L.circleMarker([e.lat, e.lon], { renderer: G.rPts, radius: 2.8, color: '#0b1220', weight: 1, opacity: F, fillColor: SYM.equip, fillOpacity: F })
+        : L.marker([e.lat, e.lon], { icon: eqIcon, zIndexOffset: 300, opacity: dim ? 0.25 : 1 })).bindPopup(popupHtml(info))
       mk.on('click', () => select(`a:${e.asset_id}`, info, [e.lat, e.lon]))
       mk.addTo(G.equip)
       idx.current.asset[e.asset_id] = { ll: [e.lat, e.lon], layer: mk, info, key: `a:${e.asset_id}` }
@@ -357,9 +365,9 @@ export default function GisMap({ request, active }) {
       if (!vis(l.feeder_id)) continue
       const ht = l.kind === 'HT'
       const ug = l.underground
-      const style = ug ? { renderer: G.rLines, color: ht ? SYM.ugHt : SYM.ugLt, weight: ht ? 3.4 : 2.4, opacity: 0.95, dashArray: '7 5' }
-        : ht ? { renderer: G.rLines, color: fcolor[l.feeder_id] || '#38bdf8', weight: 3.2, opacity: 0.9 }
-        : { renderer: G.rLines, color: l.kind === 'LT' ? SYM.ltLine : '#94a3b8', weight: 1.6, opacity: 0.75 }
+      const style = ug ? { renderer: G.rLines, color: ht ? SYM.ugHt : SYM.ugLt, weight: ht ? 3.4 : 2.4, opacity: 0.95 * F, dashArray: '7 5' }
+        : ht ? { renderer: G.rLines, color: fcolor[l.feeder_id] || '#38bdf8', weight: 3.2, opacity: 0.9 * F }
+        : { renderer: G.rLines, color: l.kind === 'LT' ? SYM.ltLine : '#94a3b8', weight: 1.6, opacity: 0.75 * F }
       const c = l.cable || {}
       const rows = [['From', label[l.from]], ['To', label[l.to]], ['Laying', ug ? 'Underground' : 'Overhead'], ['Connection type', l.type],
         ['Voltage (kV)', l.kv], ['Feeder', names.f[l.feeder_id]], ['Cable', [c.cable_type, c.cable_size, c.cores && `${c.cores} core`, c.insulation_type].filter(Boolean).join(' · ')],
@@ -374,16 +382,16 @@ export default function GisMap({ request, active }) {
       const info = { type: `${p.kind} pole`, title: p.nin || p.pole_no, rows: [['Pole number', p.pole_no], ['Type', p.pole_type], ['Condition', p.pole_condition],
         ['Voltage', p.voltage_level], ['Feeder', names.f[p.feeder_id]], ['DTC', p.dtc_id ? names.d[p.dtc_id] || `#${p.dtc_id}` : 'none (feeder line)'],
         ['Connections drawn', p.connected ? deg[p.asset_id] || 0 : 'no connection record (unknown)'], ['Latitude', p.lat], ['Longitude', p.lon]] }
-      const mk = L.circleMarker([p.lat, p.lon], { renderer: G.rPts, radius: k === 'lt' ? 3.6 : 5, color: '#0b1220', weight: 1, fillColor: SYM[k], fillOpacity: 0.95 })
+      const mk = L.circleMarker([p.lat, p.lon], { renderer: G.rPts, radius: k === 'lt' ? 3.6 : 5, color: '#0b1220', weight: 1, opacity: F, fillColor: SYM[k], fillOpacity: 0.95 * F })
         .bindPopup(popupHtml(info), { autoClose: true })
       mk.on('click', () => select(`a:${p.asset_id}`, info, [p.lat, p.lon]))
       mk.addTo(G[k])
       idx.current.asset[p.asset_id] = { ll: [p.lat, p.lon], layer: mk, info, key: `a:${p.asset_id}` }
-      if (!p.connected) L.circleMarker([p.lat, p.lon], { renderer: G.rPts, radius: 8, color: SYM.unk, weight: 2, fill: false, interactive: false }).addTo(G.unk)
+      if (!p.connected) L.circleMarker([p.lat, p.lon], { renderer: G.rPts, radius: 8, color: SYM.unk, weight: 2, opacity: F, fill: false, interactive: false }).addTo(G.unk)
     }
     if (pending.current) { applyFocus(pending.current); pending.current = null; fitted.current = data }
     else if (fitted.current !== data) { fitScope(); fitted.current = data }
-  }, [data, offF, fcolor])
+  }, [data, offF, fcolor, dim])
 
   // ---- layer visibility
   useEffect(() => {
@@ -520,7 +528,51 @@ export default function GisMap({ request, active }) {
     if (map.current && !map.current.getBounds().contains(after)) map.current.flyTo(after, Math.max(map.current.getZoom(), 17))
   }, [cmp])
 
-  async function runAnalysis(type, kind, id, show) {
+  // analysis markers only for feeders whose checkbox is on (an item is hidden when any of its assets / end points is on a switched-off feeder)
+  const hiddenFeeders = useMemo(() => {
+    const off = new Set(Object.entries(offF).filter(([, v]) => v).map(([k]) => Number(k)))
+    if (!off.size || !data) return null
+    const ids = new Set(), pos = new Set()
+    const key = (a, b) => `${Number(a).toFixed(6)},${Number(b).toFixed(6)}`
+    for (const x of [...data.poles, ...data.dtcs, ...(data.equipment || [])]) {
+      if (!off.has(x.feeder_id)) continue
+      ids.add(x.asset_id)
+      if (x.lat != null) pos.add(key(x.lat, x.lon))
+    }
+    const hide = (item, pts) => {
+      if (item) {
+        if (off.has(item.feeder_id)) return true
+        for (const a of [item.asset_id, ...(item.pair || [])]) if (a != null && ids.has(a)) return true
+      }
+      return pts.some((p) => p && pos.has(key(p[0], p[1])))
+    }
+    return { count: off.size, hide }
+  }, [offF, data])
+  function makeLayers(type, d, pk = poleKind) {
+    return buildLayers(type, d, groups.current.rPts, (item) => {      // same canvas as the poles: both stay clickable
+      if (item.suggestion && item.asset_id) { setSelAsset(item.asset_id); setDragLL(item.suggested); return }
+      const it = idx.current.asset[item.asset_id]
+      if (it) select(it.key, it.info, it.ll, it.layer, 18); else if (item.asset_id) setSelAsset(item.asset_id)
+    }, combineHide(sid ? hiddenFeeders?.hide : null, pk))
+  }
+  // "HT poles with …": only HT (and HT+LT) poles are highlighted; LT likewise
+  function combineHide(feederHide, pk) {
+    const kindHide = pk ? (item) => item?.type === 'POLE' && item.kind && !(item.kind === pk || item.kind === 'HT+LT') : null
+    if (!feederHide && !kindHide) return null
+    return (item, pts) => (kindHide && kindHide(item)) || (feederHide && feederHide(item, pts))
+  }
+  useEffect(() => {                                   // feeder checkbox changed: redraw the current analysis without re-querying
+    const m = map.current
+    if (!m || !ana) return
+    for (const l of ana.layers) m.removeLayer(l.group)
+    const layers = makeLayers(ana.type, ana.data)
+    for (const l of layers) if (anaOn[l.key]) l.group.addTo(m)
+    setAna((a) => (a ? { ...a, layers } : a))
+  }, [hiddenFeeders])
+
+  const SHOW_KEYS = { cut_points: ['cut'], endpoints: ['end'], junctions: ['junc'], bridges: ['bridge'], network_breaks: ['break'],
+    duplicates: ['dup'], cross_feeder: ['cross'], isolated: ['iso'], no_outgoing: ['noout'], no_incoming: ['noin'] }
+  async function runAnalysis(type, kind, id, show, pk = null) {
     const m = map.current
     if (ana) for (const l of ana.layers) m.removeLayer(l.group)
     if (!type) { setAna(null); return }
@@ -532,15 +584,17 @@ export default function GisMap({ request, active }) {
     setAnaBusy(true); setErr(null)
     try {
       const d = type === 'connectivity' ? await api.connectivity(kind, id) : type === 'validation' ? await api.validation(kind, id) : await api.gis(type, kind, id)
-      const layers = buildLayers(type, d, groups.current.rPts, (item) => {      // same canvas as the poles: both stay clickable
-        if (item.suggestion && item.asset_id) { setSelAsset(item.asset_id); setDragLL(item.suggested); return }
-        const it = idx.current.asset[item.asset_id]
-        if (it) select(it.key, it.info, it.ll, it.layer, 18); else if (item.asset_id) setSelAsset(item.asset_id)
-      })
+      setPoleKind(pk)
+      const layers = makeLayers(type, d, pk)
+      const only = SHOW_KEYS[show] || null                 // the chat asked about one thing (e.g. endpoints): show just that layer
       const on = {}
-      for (const l of layers) { on[l.key] = true; l.group.addTo(m) }
+      for (const l of layers) { on[l.key] = !only || only.includes(l.key); if (on[l.key]) l.group.addTo(m) }
       setAnaOn(on)
-      setAna({ type, kind, id, data: d, layers })
+      setAna({ type, kind, id, data: d, layers, show })
+      if (show) {                                          // from a chat question: zoom to the highlighted results
+        const pts = layers.filter((l) => on[l.key]).flatMap((l) => l.items.map((x) => x.ll)).filter(Boolean)
+        if (pts.length) m.fitBounds(L.latLngBounds(pts).pad(0.08), { maxZoom: 17 })
+      }
     } catch (e) { setErr(e.message) } finally { setAnaBusy(false) }
   }
   const toggleAna = (k) => {
@@ -642,8 +696,9 @@ export default function GisMap({ request, active }) {
           <label className="gl"><input type="radio" checked={anaScope === 'substation'} onChange={() => setAnaScope('substation')} />this substation</label>
           <label className="gl"><input type="radio" checked={anaScope === 'feeder'} onChange={() => setAnaScope('feeder')} />selected feeder</label>
           {anaBusy && <div className="gl-note">analysing…</div>}
+          {ana && <label className="gl"><input type="checkbox" checked={focusDim} onChange={() => setFocusDim(!focusDim)} />Fade the rest of the network</label>}
           {ana && <>
-            <div className="gl-note">{ana.kind === 'all' ? 'whole network' : `${ana.kind} #${ana.id}`}: {summaryOf(ana.type, ana.data)}{ana.stale ? ' · data changed — re-run' : ''}</div>
+            <div className="gl-note">{ana.kind === 'all' ? 'whole network' : `${ana.kind} #${ana.id}`}: {summaryOf(ana.type, ana.data)}{poleKind ? ` · only ${poleKind} poles highlighted` : ''}{hiddenFeeders ? ` · markers shown only for checked feeders (${hiddenFeeders.count} unchecked)` : ''}{ana.stale ? ' · data changed — re-run' : ''}</div>
             {ana.layers.map((l) => (
               <label key={l.key} className={`gl ${l.count ? '' : 'dis'}`}><input type="checkbox" checked={!!anaOn[l.key]} onChange={() => toggleAna(l.key)} />
                 <Swatch shape={l.shape} color={l.color} />{l.label}<small title={l.basis}>{fmt(l.count)} · {l.basis === 'gis' ? 'GIS' : l.basis.startsWith('database') ? 'DB' : l.basis}</small></label>))}

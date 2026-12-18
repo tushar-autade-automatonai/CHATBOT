@@ -466,7 +466,7 @@ def _rows(items, cols):
 def _connectivity(text, session, user, out):
     t = text.lower()
     want = None
-    if re.search(r"\bcut ?points?\b|\barticulation\b|single points? of failure|critical (poles?|points?)", t):
+    if re.search(r"\bcut ?points?\b|\barticulation\b|single points? of failure|critical (poles?|points?)|branch(ing)? poles?", t):
         want = "cut_points"
     elif re.search(r"\bbridges?\b|critical (spans?|connections?|links?)", t):
         want = "bridges"
@@ -480,8 +480,8 @@ def _connectivity(text, session, user, out):
         want = "duplicates"
     elif re.search(r"\b(multiple|two|more than one|different|other|cross)[- ]?feeders?\b", t) and re.search(r"\b(poles?|connect)", t):
         want = "cross_feeder"
-    elif re.search(r"\b(missing|no|without)\s+(incoming|outgoing|in|out)\b|\b(incoming|outgoing) connections? missing", t) and "dtc" not in t:
-        want = "no_incoming" if re.search(r"incoming|\bin\b", t) else "endpoints"
+    elif (q := re.search(r"\b(?:missing|no|without|zero|0)\s+(incoming|outgoing|in|out)\b|\b(incoming|outgoing) connections? (?:is |are )?missing", t)) and "dtc" not in t:
+        want = "no_incoming" if (q.group(1) or q.group(2)) in ("incoming", "in") else "no_outgoing"
     elif re.search(r"\b(reversed?|wrong|opposite) (direction|flow)", t):
         want = "reversed"
     elif re.search(r"\b(disconnected|isolated|orphan|unconnected|not connected)\b", t) and re.search(r"\b(ht|lt)\b", t) or \
@@ -495,16 +495,15 @@ def _connectivity(text, session, user, out):
     s = a["summary"]
     kf = "HT" if re.search(r"\bht\b", t) else "LT" if re.search(r"\blt\b", t) else None
     head = f"**Connectivity of {name}** (recorded connections only): {s['assets']:,} assets, {s['connections']:,} connections, {s['components']} connected section(s)."
-    out["map"] = _map_req(kind, sid, name, {"type": "connectivity", "show": want})
+    out["map"] = _map_req(kind, sid, name, {"type": "connectivity", "show": want, "pole_kind": kf})
     if want == "cut_points":
         items = a["cut_points"]
         crit = [c for c in items if c["affected"] >= graph.CRITICAL]
-        out["table"] = _tbl(["asset id", "cut point", "assets cut off if it fails", "of which"], [[c["asset_id"], c["label"], c["affected"],
+        out["table"] = _tbl(["asset id", "cut point", "outgoing connections", "assets downstream", "of which"], [[c["asset_id"], c["label"], c["outgoing"], c["affected"],
                             ", ".join(f"{v} {k}" for k, v in (c.get("affected_types") or {}).items())] for c in items[:200]], len(items) > 200)
-        return (head + f"\n**{s['cut_points']:,} cut points** (articulation points): a failure at any of them disconnects part of the network; "
-                f"**{s['critical_cut_points']:,}** would cut off {graph.CRITICAL} or more assets. "
-                + (f"Most critical: **{items[0]['label']}** — {items[0]['affected']:,} assets downstream." if items else "")
-                + "\nA radial distribution network has a cut point at almost every pole; the ranking shows where a single fault hurts most.")
+        return (head + f"\n**{s['cut_points']:,} cut points**: poles with 2 or more recorded outgoing connections, where the line splits. "
+                f"**{s['critical_cut_points']:,}** of them feed {graph.CRITICAL} or more assets downstream. "
+                + (f"Largest: **{items[0]['label']}** — {items[0]['outgoing']} outgoing, {items[0]['affected']:,} assets downstream." if items else ""))
     if want == "bridges":
         out["table"] = _tbl(["from", "to", "assets cut off", "connection ids"], [[b["from_label"], b["to_label"], b["affected"], ", ".join(map(str, b["connection_ids"]))] for b in a["bridges"][:200]])
         return head + f"\n**{s['bridges']:,} bridge connections** — each is the only recorded path to the assets beyond it."
@@ -531,9 +530,22 @@ def _connectivity(text, session, user, out):
         out["table"] = _tbl(["asset id", "pole", "own feeder", "also wired to feeder(s)", "via"], [[c["asset_id"], c["label"], c["own_feeder_name"], ", ".join(x or "?" for x in c["other_feeder_names"]), "; ".join(c["via"])] for c in items])
         return head + (f"\n**{len(items)}** poles are wired (recorded connections) to poles/DTCs of a feeder other than their own, so they connect "
                        f"**two or more feeders**; **{multi}** of them touch two or more *other* feeders. These are either real tie points or mapping errors.")
-    if want == "no_incoming":
-        out["table"] = _tbl(["asset id", "asset", "outgoing"], [[e["asset_id"], e["label"], e["outgoing"]] for e in a["no_incoming"]])
-        return head + f"\n**{s['no_incoming']}** assets have no *incoming* connection in the recorded direction (from → to) although they are connected."
+    if want in ("no_incoming", "no_outgoing"):
+        inc = want == "no_incoming"
+        allx = a[want]
+        items = [e for e in allx if not kf or e["kind"] in (kf, "HT+LT")]
+        other = "outgoing" if inc else "incoming"
+        out["table"] = _tbl(["asset id", "asset", "kind", f"{other} connections", "lat", "lon"],
+                            [[e["asset_id"], e["label"], e["kind"] or e["type"], e[other], e["lat"], e["lon"]] for e in items])
+        if kf:
+            only = sum(1 for e in items if e["kind"] == kf)
+            what = f"**{len(items):,} {kf} pole{'' if len(items) == 1 else 's'}** ({only:,} {kf} + {len(items) - only:,} HT+LT)"
+        else:
+            what = f"**{len(items):,} {'asset' if inc else 'pole'}{'' if len(items) == 1 else 's'}**"
+        dead = sum(1 for e in items if not e[other])
+        return (head + f"\n{what} {'has' if len(items) == 1 else 'have'} **no {'incoming' if inc else 'outgoing'} connection** in the recorded direction (from → to)."
+                + (f" {dead:,} of them have no {other} connection either (no connection at all inside {name})." if dead else "")
+                + ("" if inc else " Poles with no outgoing connection are normally the line ends; the rest may have their connections recorded in the wrong direction."))
     if want == "reversed":
         out["table"] = _tbl(["connection id", "recorded from", "recorded to"], [[r["connection_id"], r["from_label"], r["to_label"]] for r in a["reversed"]])
         return head + f"\n**{s['reversed_direction']}** connections are recorded pointing towards the source (from downstream to upstream)."

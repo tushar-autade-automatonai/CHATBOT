@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.exc import DBAPIError
 
 from backend import assistant, auth, config, db, edits, gis_analysis, graph, sqlguard, validation, writedb
+from backend import network as net
 from backend.main import app
 
 WRITE = os.getenv("MSEDCL_WRITE_TESTS") == "1" and config.EDITING_ENABLED and config.DB_NAME != "msedcl_poles_v1"
@@ -205,19 +206,27 @@ def test_graph_uses_only_live_recorded_connections():
     assert len(g.edges) == n
 
 
-def test_cut_points_match_brute_force_on_a_dtc():
-    """Every reported cut point really disconnects exactly the reported number of assets from the transformer."""
-    a = graph.analyze("dtc", DTC)
+def test_cut_points_are_poles_with_two_or_more_outgoing():
+    """Cut point = pole with 2+ recorded outgoing connections (distinct assets, live, in scope); 'affected' = assets downstream."""
+    a = graph.analyze("substation", SUB, top=100000)
     g = graph.get()
-    S = graph.scope_nodes(g, "dtc", DTC)
-    root = a["components"][0]["root"]["asset_id"]
-    reach = lambda blocked: graph._bfs(g, root, allowed=S, blocked=blocked)[0]
-    full = reach(None)
-    for c in a["cut_points"]:
-        assert len(full) - 1 - len(reach(c["asset_id"])) == c["affected"]
-    non_cut = set(S) - {c["asset_id"] for c in a["cut_points"]} - {root}
-    for v in list(non_cut)[:20]:
-        assert len(full) - 1 - len(reach(v)) == 0
+    S = graph.scope_nodes(g, "substation", SUB)
+    outs = {}
+    for _cid, x, y, _t, _kv in g.edges:
+        if x in S and y in S and x != y:
+            outs.setdefault(x, set()).add(y)
+    expected = {v for v, o in outs.items() if len(o) >= 2 and g.nodes[v]["pole_id"] is not None}
+    got = {c["asset_id"]: c for c in a["cut_points"]}
+    assert set(got) == expected and expected
+    assert a["summary"]["cut_points"] == len(expected)
+    for v, c in list(got.items())[:50]:
+        assert c["outgoing"] == len(outs[v])
+        seen, todo = {v}, [v]                      # independent downstream walk
+        while todo:
+            for y in outs.get(todo.pop(), ()):
+                if y not in seen:
+                    seen.add(y); todo.append(y)
+        assert c["affected"] == len(seen) - 1
 
 
 def test_isolated_poles_agree_with_validation():
@@ -261,3 +270,49 @@ def test_export_neutralises_formulas():
     import csv
     rows = list(csv.reader(r.content.decode("utf-8-sig").splitlines()))
     assert rows[1][0].startswith("'=") and rows[2][0] == "-12.5"
+
+
+# ------------------------------------------------------------------ each question stands on its own, typos tolerated
+def test_question_without_back_reference_does_not_reuse_previous_scope():
+    sid = "pytest-independent"
+    assistant.answer("How many HT poles in 11KV CHETNA feeder?", sid)
+    r = assistant.answer("how many dtcs are there?", sid)
+    assert "CHETNA" not in r["answer"]
+    n = db.scalar("SELECT count(*) FROM distribution_transformer_master WHERE is_delete = 0")
+    assert f"{n:,}" in r["answer"]
+
+
+def test_back_reference_uses_the_kind_it_names():
+    sid = "pytest-backref"
+    assistant.answer("how many outgoing connections does dtc MANTRI DP have", sid)      # context: DTC + its feeder
+    r = assistant.answer("How many poles in this feeder", sid)
+    assert "Feeder **11KV CHETNA**" in r["answer"]
+
+
+def test_misspelt_and_uppercase_questions_are_understood():
+    from backend import spelling
+    assert spelling.correct("find tree encrochment in pannalalnagr substaion")[0] == "find tree encroachment in pannalalnagr substation"
+    assert spelling.correct("Pole 4675/044211/201/HT/PL/054 histroy")[0] == "Pole 4675/044211/201/HT/PL/054 history"   # NIN untouched
+    r = assistant.answer("FIND CUTPOINTS IN 11kv chetna FEDER")
+    assert "11KV CHETNA" in r["answer"] and "cut points" in r["answer"]
+    r = assistant.answer("how many outgong conections does dtc MANTRI DP have")
+    assert "outgoing LT line" in r["answer"] and "read as" in r["answer"]
+
+
+def test_network_wide_ht_pole_count_respects_category():
+    r = assistant.answer("how many HT poles are there")
+    n = db.scalar(f"""SELECT count(*) FROM pole_asset p JOIN assets a ON a.id = p.asset_id AND a."isDelete" IS NOT TRUE WHERE {net.KIND} = 'HT'""")
+    assert f"**{n:,} HT poles**" in r["answer"]
+
+
+def test_feeder_named_inside_substation_is_the_scope_and_no_outgoing_is_answered():
+    r = assistant.answer("Tell me the count of HT poles with no outgoing connection in water works feeder IN PANNALALNAGAR SUBSTATION")
+    assert "feeder 11 kV WATER WORKS" in r["answer"] and "no outgoing connection" in r["answer"]
+    fid = r["map"]["feeder_id"]
+    expected = db.records(f"""SELECT a.id FROM pole_asset p JOIN assets a ON a.id = p.asset_id AND a."isDelete" IS NOT TRUE
+        JOIN sites s ON s.id = a.site_id AND s."isDelete" IS NOT TRUE
+        WHERE s.feeder_id = :f AND {net.KIND} IN ('HT', 'HT+LT') AND NOT EXISTS (
+            SELECT 1 FROM asset_connections c JOIN assets t ON t.id = c.to_asset_id AND t."isDelete" IS NOT TRUE
+            WHERE c.from_asset_id = a.id AND c."isDelete" IS NOT TRUE)""", {"f": fid})
+    assert sorted(x[0] for x in r["table"]["rows"]) == sorted(e["id"] for e in expected)
+    assert r["map"]["analysis"]["show"] == "no_outgoing" and r["map"]["analysis"]["pole_kind"] == "HT"

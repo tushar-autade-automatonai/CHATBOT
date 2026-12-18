@@ -4,8 +4,8 @@ Nodes are live assets; an edge is a live asset_connections record (several recor
 electrical edge, reported as duplicates). Sources are the substation-side equipment that feeds a network
 (incoming feeder, busbar, power transformer, switchgear, circuit breaker); for a DTC scope the transformer is the source.
 
-Analyses: components (isolated sections / network breaks), endpoints, junctions, articulation points (cut points) and
-bridges with the number of assets each would cut off, upstream/downstream of an asset, source-to-asset trace,
+Analyses: components (isolated sections / network breaks), endpoints, junctions, cut points (poles with 2+ recorded outgoing
+connections, with the assets downstream of each), bridges with the number of assets each would cut off, upstream/downstream of an asset, source-to-asset trace,
 recorded-direction problems, cross-feeder links, DTC outgoing LT circuits, and network snapshots for comparison.
 """
 import json
@@ -225,18 +225,17 @@ def _type_counts(g, ids):
     return dict(c)
 
 
-def _subtree(parent_of, root_child, S):
-    """Nodes in the DFS subtree of root_child."""
-    kids = defaultdict(list)
-    for c, p in parent_of.items():
-        if p is not None:
-            kids[p].append(c)
-    out, q = [], [root_child]
+def _down_recorded(g, v, cset):
+    """Assets reached from v by following recorded outgoing connections inside the scope (v itself excluded)."""
+    seen, q = {v}, deque([v])
     while q:
-        a = q.pop()
-        out.append(a)
-        q.extend(kids.get(a, ()))
-    return out
+        a = q.popleft()
+        for b in g.out_n.get(a, ()):
+            if b in cset and b not in seen:
+                seen.add(b)
+                q.append(b)
+    seen.discard(v)
+    return list(seen)
 
 
 def analyze(kind: str, sid: int, top: int = 200):
@@ -245,7 +244,7 @@ def analyze(kind: str, sid: int, top: int = 200):
     S = scope_nodes(g, kind, sid)
     comps = _components(g, S)
     endpoints, junctions, isolated, cut_points, bridges, components = [], [], [], [], [], []
-    no_incoming, reversed_edges = [], []
+    no_incoming, no_outgoing, reversed_edges = [], [], []
     for ci, comp in enumerate(comps):
         cset = set(comp)
         root, root_kind = _pick_root(g, comp, kind, sid)
@@ -253,6 +252,8 @@ def analyze(kind: str, sid: int, top: int = 200):
             a = comp[0]
             if g.nodes[a]["pole_id"] is not None or g.nodes[a]["dtc_master"]:      # substation records never carry connections
                 isolated.append(brief(g, a, reason="no live connection record"))
+                if g.nodes[a]["pole_id"] is not None:
+                    no_outgoing.append(brief(g, a, incoming=0))
             continue
         assumed = root is None
         if assumed:                         # no recorded source in this section: use its best-connected HT asset (stated as an assumption)
@@ -271,19 +272,20 @@ def analyze(kind: str, sid: int, top: int = 200):
                 endpoints.append(brief(g, a, degree=1))
             elif deg >= 3:
                 junctions.append(brief(g, a, degree=deg))
+            if g.nodes[a]["pole_id"] is not None and not (g.out_n.get(a, set()) & cset):
+                no_outgoing.append(brief(g, a, incoming=len(g.in_n.get(a, set()) & cset)))
             if a != root and not (g.in_n.get(a, set()) & cset) and _is_network_node(g.nodes[a]):
                 no_incoming.append(brief(g, a, outgoing=len(g.out_n.get(a, set()) & cset)))
-        # cut points: removing v disconnects each child subtree u with low[u] >= disc[v] from the root side
+        # cut points: poles that split the line, i.e. with 2 or more recorded outgoing connections to different assets
+        for v in comp:
+            if g.nodes[v]["pole_id"] is None:
+                continue
+            outs = g.out_n.get(v, set()) & cset
+            if len(outs) >= 2:
+                below = _down_recorded(g, v, cset)
+                cut_points.append(brief(g, v, outgoing=len(outs), affected=len(below), component=ci, _below=below))
         for v in order:
             kids = [u for u in g.adj[v] if u in cset and parent.get(u) == v]
-            if v == root:
-                if len(kids) >= 2:
-                    big = max(size[u] for u in kids)
-                    cut_points.append(brief(g, v, affected=len(comp) - 1 - big if assumed else len(comp) - 1, component=ci, is_root=True))
-                continue
-            sep = [u for u in kids if low[u] >= disc[v]]
-            if sep:
-                cut_points.append(brief(g, v, affected=sum(size[u] for u in sep), component=ci, _sep=sep, _parent=parent, _cset=cset))
             # bridge = tree edge (v, u) whose far side has no back edge above v
             for u in kids:
                 if low[u] > disc[v]:
@@ -302,9 +304,9 @@ def analyze(kind: str, sid: int, top: int = 200):
     cross = cross_feeder(g, S) if kind != "dtc" else []
     cut_points.sort(key=lambda x: -x["affected"])
     for i, c in enumerate(cut_points):          # type breakdown only for the ones that are returned
-        sep, par, cs = c.pop("_sep", None), c.pop("_parent", None), c.pop("_cset", None)
-        if sep and i < top:
-            c["affected_types"] = _type_counts(g, [x for u in sep for x in _subtree(par, u, cs)])
+        below = c.pop("_below")
+        if i < top:
+            c["affected_types"] = _type_counts(g, below)
     bridges.sort(key=lambda x: -x["affected"])
     main = components[0] if components else None
     sections = [c for c in components[1:]] + ([] if not main or main["has_source"] or kind == "dtc" else [])
@@ -316,16 +318,17 @@ def analyze(kind: str, sid: int, top: int = 200):
             "components": len(components), "isolated_assets": len(isolated), "endpoints": len(endpoints), "junctions": len(junctions),
             "cut_points": len(cut_points), "critical_cut_points": sum(1 for c in cut_points if c["affected"] >= CRITICAL), "bridges": len(bridges), "duplicate_connections": len(dups),
             "sections_without_source": sum(1 for c in components if not c["has_source"]) if kind != "dtc" else None,
-            "no_incoming": len(no_incoming), "reversed_direction": len(reversed_edges), "cross_feeder_links": len(cross),
+            "no_incoming": len(no_incoming), "no_outgoing": len(no_outgoing), "reversed_direction": len(reversed_edges), "cross_feeder_links": len(cross),
         },
         "components": components[:top], "isolated": isolated[:top * 5], "endpoints": endpoints[:top * 5], "junctions": junctions[:top * 2],
-        "cut_points": cut_points[:top], "bridges": bridges[:top], "duplicates": dups[:top], "no_incoming": no_incoming[:top * 2],
+        "cut_points": cut_points[:top], "bridges": bridges[:top], "duplicates": dups[:top], "no_incoming": no_incoming[:top * 2], "no_outgoing": no_outgoing[:top * 25],
         "reversed": reversed_edges[:top], "cross_feeder": cross[:top], "network_breaks": sections[:top],
         "notes": ["Connectivity comes only from live asset_connections records; nothing is inferred from distance.",
                   "Source = incoming feeder / busbar / power transformer / switchgear / circuit breaker recorded in the same connected section"
                   + (" (the transformer for a DTC)." if kind == "dtc" else "."),
                   "A section with no recorded source is analysed from its best-connected HT asset; its cut-point counts mean "
-                  "'assets separated from the rest of that section'."],
+                  "'assets separated from the rest of that section'.",
+                  "Cut point = pole with 2 or more recorded outgoing connections; 'affected' = assets reached downstream along recorded outgoing connections."],
     }
 
 
