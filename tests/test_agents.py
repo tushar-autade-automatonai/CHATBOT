@@ -4,7 +4,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import assistant, db
+from backend import assistant, db, network
 from backend.agents import memory, orchestrator, report_agent
 from backend.main import app
 
@@ -26,8 +26,7 @@ def agents_of(r):
 
 def orphans(where="TRUE", **p):
     return db.scalar(f"""SELECT count(*) FROM pole_asset p JOIN assets a ON a.id = p.asset_id JOIN sites s ON s.id = p.site_id
-        WHERE a."isDelete" IS NOT TRUE AND s."isDelete" IS NOT TRUE AND NOT EXISTS (SELECT 1 FROM asset_connections c
-              WHERE c."isDelete" IS NOT TRUE AND a.id IN (c.from_asset_id, c.to_asset_id)) AND {where}""", p)
+        WHERE a."isDelete" IS NOT TRUE AND s."isDelete" IS NOT TRUE AND NOT {network.POLE_CONNECTED} AND {where}""", p)
 
 
 def motibag():
@@ -54,7 +53,7 @@ def test_disconnected_ht_poles_on_the_map():
 def test_this_feeder_follows_the_conversation():
     first = ask("Find all disconnected poles in this feeder.")
     assert "No feeder has been selected" in first["answer"]
-    second = ask("Find all disconnected poles in 11KV CHETNA feeder", first["session_id"])
+    second = ask("Find all disconnected poles in Bachat Bhawan feeder", first["session_id"])
     third = ask("Find all disconnected poles in this feeder.", first["session_id"])
     assert len(third["table"]["rows"]) == len(second["table"]["rows"]) > 0
 
@@ -66,7 +65,7 @@ def test_dtcs_over_a_pole_count():
 
 def test_pole_troubleshooting_and_follow_up():
     pole = db.scalar("""SELECT a.id FROM pole_asset p JOIN assets a ON a.id = p.asset_id JOIN sites s ON s.id = p.site_id
-        WHERE a."isDelete" IS NOT TRUE AND s."isDelete" IS NOT TRUE AND NOT EXISTS (SELECT 1 FROM asset_connections c
+        WHERE a."isDelete" IS NOT TRUE AND s."isDelete" IS NOT TRUE AND NOT a.is_virtual AND NOT EXISTS (SELECT 1 FROM asset_connections c
               WHERE c."isDelete" IS NOT TRUE AND a.id IN (c.from_asset_id, c.to_asset_id)) ORDER BY a.id LIMIT 1""")
     r = ask(f"Why is pole asset {pole} disconnected?")
     assert "no active connection record" in r["answer"]
@@ -105,3 +104,13 @@ def test_stream_reports_each_step_then_the_answer():
     assert any(e.get("status") == "running" for e in events)
     stats = client.get("/api/agents/stats").json()
     assert stats["completed"] >= 2 and stats["total_agents"] == 8
+
+
+def test_virtual_pole_on_a_connected_pole_is_not_an_orphan():
+    virtual = db.scalar(f"""SELECT a.id FROM pole_asset p JOIN assets a ON a.id = p.asset_id JOIN sites s ON s.id = p.site_id
+        WHERE a."isDelete" IS NOT TRUE AND s."isDelete" IS NOT TRUE AND NOT {network.DIRECT_CONNECTION}
+          AND {network.CONNECTED_PARENT} IS NOT NULL ORDER BY a.id LIMIT 1""")
+    assert virtual
+    listed = {row[0] for row in ask("show orphan poles")["table"]["rows"]}
+    assert virtual not in listed
+    assert "It is not disconnected" in ask(f"Why is pole asset {virtual} disconnected?")["answer"]

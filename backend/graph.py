@@ -47,6 +47,7 @@ def _load():
     nodes = {}
     for r in db.records(f"""
             SELECT a.id, a.asset_type_code AS type, a.nin, a.latitude::float8 AS lat, a.longitude::float8 AS lon, a.site_id, a.is_dummy, a.parent_asset_id,
+                   CASE WHEN a.is_virtual AND p.id IS NOT NULL THEN {net.CONNECTED_PARENT} END AS connected_parent,
                    COALESCE(bb.voltage_kv, lf.voltage_kv, inc.voltage_kv, cb.rated_voltage_kv::text) AS kv,
                    p.id AS pole_id, CASE WHEN p.id IS NULL THEN NULL ELSE {kind} END AS kind, p.pole_number AS pole_no,
                    s.substation_id, s.dtc_id, COALESCE(CASE WHEN m.is_delete = 0 THEN m.feeder_id END, s.feeder_id) AS feeder_id,
@@ -255,6 +256,9 @@ def analyze(kind: str, sid: int, top: int = 200):
         root, root_kind = _pick_root(g, comp, kind, sid)
         if len(comp) == 1:
             a = comp[0]
+            # Parent wiring is evidence for the orphan check, never a synthetic graph edge.
+            if g.nodes[a].get("connected_parent"):
+                continue
             if g.nodes[a]["pole_id"] is not None or g.nodes[a]["dtc_master"]:      # substation records never carry connections
                 isolated.append(brief(g, a, reason="no connections within the selected network"))
                 if g.nodes[a]["pole_id"] is not None:

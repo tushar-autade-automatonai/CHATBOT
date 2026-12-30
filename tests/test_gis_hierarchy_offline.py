@@ -288,6 +288,11 @@ def test_orphan_report_requires_zero_incoming_and_zero_outgoing():
                           WHERE to_asset_id = p.asset_id AND "isDelete" IS NOT TRUE)
           AND NOT EXISTS (SELECT 1 FROM asset_connections
                           WHERE from_asset_id = p.asset_id AND "isDelete" IS NOT TRUE)
+          AND NOT EXISTS (SELECT 1 FROM assets parent JOIN asset_connections c        -- virtual pole on a connected pole
+                            ON parent.id IN (c.from_asset_id, c.to_asset_id) AND c."isDelete" IS NOT TRUE
+                          WHERE a.is_virtual AND parent.id = a.parent_asset_id AND parent.site_id = a.site_id
+                            AND parent.asset_type_code = 'POLE' AND NOT parent.is_virtual
+                            AND parent.is_dummy IS NOT TRUE AND parent."isDelete" IS NOT TRUE)
         ORDER BY p.nin""", {"sid": SUB_PANNALAL})
     report = net.substation_issues(SUB_PANNALAL, limit=len(expected) + 1)["orphan_poles"]
     orphan_nins = [p["nin"] for p in expected]

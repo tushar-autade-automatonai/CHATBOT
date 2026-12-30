@@ -86,7 +86,7 @@ def substation_hierarchy(sid: int):
 
 _POLE_COLS = f"""p.id AS pole_id, p.asset_id, p.nin, p.painted_pole_number AS pole_no, {net.KIND} AS kind, p.pole_type, p.pole_structure,
        p.pole_condition, p.pole_height, p.voltage_level, a.latitude, a.longitude,
-       {net.POLE_CONNECTION_COUNT} AS connections"""
+       {net.POLE_CONNECTION_COUNT} AS connections, {net.CONNECTION_ASSET} AS connection_asset_id"""
 
 # DTCs whose transformer asset has a live connection to the pole (transformer matched on nin, else through its site)
 _FED_DTCS = f"""(SELECT json_agg(DISTINCT jsonb_build_object('id', m2.id, 'name', COALESCE(m2.dtc_name, m2.display_name), 'code', m2.dtc_code))
@@ -160,7 +160,7 @@ def pole_detail(ident: str):
                    CASE WHEN op.id IS NULL THEN NULL ELSE {net.KIND.replace('p.', 'op.')} END AS kind, c.connection_type
             FROM asset_connections c JOIN assets o ON o.id = CASE WHEN c.from_asset_id = :a THEN c.to_asset_id ELSE c.from_asset_id END
             LEFT JOIN pole_asset op ON op.asset_id = o.id
-            WHERE {net.ACTIVE_CONN} AND (c.from_asset_id = :a OR c.to_asset_id = :a) ORDER BY o.id""", {"a": r["asset_id"]}, limit=50)
+            WHERE {net.ACTIVE_CONN} AND (c.from_asset_id = :a OR c.to_asset_id = :a) ORDER BY o.id""", {"a": r["connection_asset_id"]}, limit=50)
     return rows
 
 

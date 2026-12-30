@@ -30,14 +30,14 @@ class ElectricalAgent(Agent):
         cols, rows, cut = queries.poles(task, category, orphan_only=True)
         return self.result("disconnected", f"{len(rows):,} {category + ' ' if category else ''}poles have no incoming and no outgoing connection.",
                            facts={"orphan": len(rows)}, issues=len(rows), tables=[table("Disconnected poles", cols, rows, cut)],
-                           evidence=["no non-deleted asset_connections row names the pole"])
+                           evidence=["no non-deleted asset_connections row names the pole, or its physical parent for a virtual pole"])
 
     def do_ht_gaps(self, task, shared):
         """HT poles with no HT neighbour, with the nearest other HT pole of the same feeder as a candidate to verify."""
         _, rows, _ = queries.poles(task, "HT")
         g = graph.get()
         ht = [r for r in rows if r[9] and r[10]]
-        lone = [r for r in rows if not any(g.nodes.get(b, {}).get("kind") in ("HT", "HT+LT") for b in g.adj.get(r[0], ()))]
+        lone = [r for r in rows if not g.nodes.get(r[0], {}).get("connected_parent") and not any(g.nodes.get(b, {}).get("kind") in ("HT", "HT+LT") for b in g.adj.get(r[0], ()))]
         by_feeder = {}
         for r in ht:
             by_feeder.setdefault(r[7], []).append(r)

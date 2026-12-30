@@ -28,11 +28,21 @@ KIND = """(CASE
     ELSE 'UNSPECIFIED' END)""".replace("%%", "%")
 
 ACTIVE_CONN = '(c."isDelete" IS NOT TRUE)'
-# Orphan pole = no incoming and no outgoing connection record on the pole itself (virtual poles included).
-POLE_CONNECTED = f"""EXISTS (SELECT 1 FROM asset_connections c WHERE {ACTIVE_CONN}
+# Orphan pole = no incoming and no outgoing connection. A virtual pole record shares its physical pole's wiring, so it is
+# not an orphan when that same-site parent pole is connected.
+DIRECT_CONNECTION = f"""EXISTS (SELECT 1 FROM asset_connections c WHERE {ACTIVE_CONN}
     AND p.asset_id IN (c.from_asset_id, c.to_asset_id))"""
+CONNECTED_PARENT = f"""(SELECT physical.id FROM assets v
+    JOIN assets physical ON physical.id = v.parent_asset_id AND physical.site_id = v.site_id
+    WHERE v.id = p.asset_id AND v.is_virtual IS TRUE AND v."isDelete" IS NOT TRUE
+      AND physical.asset_type_code = 'POLE' AND physical.is_virtual IS FALSE
+      AND physical.is_dummy IS NOT TRUE AND physical."isDelete" IS NOT TRUE
+      AND EXISTS (SELECT 1 FROM asset_connections c WHERE {ACTIVE_CONN}
+                  AND physical.id IN (c.from_asset_id, c.to_asset_id)))"""
+POLE_CONNECTED = f"({DIRECT_CONNECTION} OR {CONNECTED_PARENT} IS NOT NULL)"
+CONNECTION_ASSET = f"CASE WHEN {DIRECT_CONNECTION} THEN p.asset_id ELSE coalesce({CONNECTED_PARENT}, p.asset_id) END"
 POLE_CONNECTION_COUNT = f"""(SELECT count(*) FROM asset_connections c WHERE {ACTIVE_CONN}
-    AND p.asset_id IN (c.from_asset_id, c.to_asset_id))"""
+    AND ({CONNECTION_ASSET}) IN (c.from_asset_id, c.to_asset_id))"""
 
 _cache = TTLCache(maxsize=256, ttl=60)
 
@@ -357,7 +367,7 @@ def dtc_detail(dtc_id: int, page: int = 1, page_size: int = 100, kind: str | Non
     poles = db.records(f"""
         SELECT p.id AS pole_id, p.asset_id, p.nin, p.painted_pole_number AS pole_no, {KIND} AS kind, p.pole_type, p.pole_condition,
                p.voltage_level, a.latitude, a.longitude,
-               {POLE_CONNECTION_COUNT} AS active_connections
+               {POLE_CONNECTION_COUNT} AS active_connections, {CONNECTION_ASSET} AS connection_asset_id
         FROM sites s JOIN pole_asset p ON p.site_id = s.id AND p.asset_id NOT IN (SELECT id FROM assets WHERE "isDelete" IS TRUE) JOIN assets a ON a.id = p.asset_id
         WHERE s.dtc_id = :id AND s."isDelete" IS NOT TRUE {kind_sql}
         ORDER BY p.nin LIMIT :lim OFFSET :off""", params)
@@ -369,7 +379,7 @@ def dtc_detail(dtc_id: int, page: int = 1, page_size: int = 100, kind: str | Non
             p["status"] = "orphan"
         elif not asset_id:
             p["status"] = "unverified"       # no transformer asset to trace from
-        elif p["asset_id"] in reach:
+        elif p["connection_asset_id"] in reach:
             p["status"] = "connected"
         else:
             p["status"] = "truncated" if truncated else "disconnected"
@@ -393,7 +403,7 @@ def feeder_direct_poles(fid: int, page: int = 1, page_size: int = 100):
     poles = db.records(f"""
         SELECT p.id AS pole_id, p.asset_id, p.nin, p.painted_pole_number AS pole_no, {KIND} AS kind, p.pole_type, p.pole_condition, p.voltage_level,
                a.latitude, a.longitude,
-               {POLE_CONNECTION_COUNT} AS active_connections
+               {POLE_CONNECTION_COUNT} AS active_connections, {CONNECTION_ASSET} AS connection_asset_id
         FROM sites s JOIN pole_asset p ON p.site_id = s.id AND p.asset_id NOT IN (SELECT id FROM assets WHERE "isDelete" IS TRUE) JOIN assets a ON a.id = p.asset_id
         WHERE s.feeder_id = :id AND s.dtc_id IS NULL AND s."isDelete" IS NOT TRUE
         ORDER BY p.nin LIMIT :lim OFFSET :off""", {"id": fid, "lim": page_size, "off": (page - 1) * page_size})

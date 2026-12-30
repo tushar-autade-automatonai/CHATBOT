@@ -85,7 +85,7 @@ POLE_CHECKS = [
     ("invalid_health_index", "Asset health index outside 0–100", 1, 1, [("pole_asset", "asset_health_index")],
      "p.asset_health_index IS NOT NULL AND (p.asset_health_index < 0 OR p.asset_health_index > 100)", "p.asset_health_index::text"),
     ("missing_connection", "No connection to a non-deleted asset on a valid site", 3, 3, [("asset_connections", "from_asset_id", "to_asset_id")],
-     """NOT EXISTS (SELECT 1 FROM asset_connections c
+     f"""{net.CONNECTED_PARENT} IS NULL AND NOT EXISTS (SELECT 1 FROM asset_connections c
                     JOIN assets o ON o.id = CASE WHEN c.from_asset_id = a.id THEN c.to_asset_id ELSE c.from_asset_id END AND o."isDelete" IS NOT TRUE
                     LEFT JOIN sites os ON os.id = o.site_id
                     WHERE c."isDelete" IS NOT TRUE AND (c.from_asset_id = a.id OR c.to_asset_id = a.id)

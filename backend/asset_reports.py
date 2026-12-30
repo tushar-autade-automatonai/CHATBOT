@@ -60,7 +60,8 @@ def _orphan_poles(m, session, out, resolve):
     total, unpictured = rows[0][-2:] if rows else (0, 0)
     _remember(session, kind, entity)
     out["evidence"] = specialists.evidence("Orphan poles", "PostgreSQL",
-        ["No incoming or outgoing connection record", "Excluded deleted sites and assets"], ["Show orphan poles without images", "Show orphan images"])
+        ["No incoming or outgoing connection record",
+         "Virtual poles use their physical parent's connections", "Excluded deleted sites and assets"], ["Show orphan poles without images", "Show orphan images"])
     what = f"orphan {category + '-only ' if category else ''}{'pole' if total == 1 else 'poles'}" + (" without a site image" if m["nopic"] else "")
     text = f"**{total:,} {what}** in {name}."
     if rows:

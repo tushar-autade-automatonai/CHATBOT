@@ -12,7 +12,7 @@ class TroubleshootingAgent(Agent):
 
     def do_explain_pole(self, task, shared):
         rows = db.records(f"""SELECT a.id, COALESCE(p.nin, a.nin) AS nin, {net.KIND} AS kind, a.latitude::float8 AS lat, a.longitude::float8 AS lon,
-                ss.name AS substation, f.name AS feeder, COALESCE(m.feeder_id, s.feeder_id) AS fid, s.substation_id AS sid, m.dtc_name, m.dtc_code
+                {net.CONNECTION_ASSET} AS wired_on, ss.name AS substation, f.name AS feeder, COALESCE(m.feeder_id, s.feeder_id) AS fid, s.substation_id AS sid, m.dtc_name, m.dtc_code
                 {queries.POLES} WHERE a.id = :a""", {"a": task.pole_id})
         if not rows:
             return self.result("explain_pole", f"No active pole with asset id {task.pole_id}.", status="skipped")
@@ -28,7 +28,11 @@ class TroubleshootingAgent(Agent):
                  f"Feeder: **{p['feeder'] or 'not recorded'}** · substation: {p['substation'] or 'not recorded'}"
                  + (f" · DTC: **{p['dtc_name']}** ({p['dtc_code']})" if p["dtc_name"] else " · no DTC assigned"),
                  f"Connections: **{len(out)} outgoing**, {len(inc)} incoming."]
-        if not live:
+        shared_wiring = not live and p["wired_on"] != p["id"]
+        if shared_wiring:
+            lines.append(f"**It is not disconnected:** this is a virtual pole on physical pole asset {p['wired_on']}, which is connected. "
+                         "The virtual record has no connection rows of its own.")
+        elif not live:
             lines.append("**Why it is disconnected:** no active connection record names this pole, in either direction."
                          + (f" {len(links)} deleted record(s) exist." if links else " There is no deleted record either, so none was ever stored."))
             if p["lat"] and p["lon"]:
@@ -42,7 +46,7 @@ class TroubleshootingAgent(Agent):
                 [["incoming", c["id"], c["f"], label(c["f"]), c["connection_type"]] for c in inc]
         view = {"substation_id": p["sid"], "focus_asset_id": p["id"], "name": p["nin"]} if p["sid"] else None
         return self.result("explain_pole", "\n".join(lines), facts={"outgoing": len(out), "incoming": len(inc), "pole": p["id"]},
-                           issues=0 if live else 1, map=view,
+                           issues=0 if live or shared_wiring else 1, map=view,
                            tables=[table("Connections", ["direction", "connection id", "asset id", "asset", "type"], rows_)] if rows_ else [],
                            evidence=[f"asset_connections rows: {', '.join(str(c['id']) for c in links) or 'none'}", "pole_asset, sites and feeders"])
 

@@ -2,7 +2,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import assistant, db
+from backend import assistant, db, network
 from backend.dq import engine, model, rules
 from backend.main import app
 
@@ -27,9 +27,8 @@ def test_excel_is_mapped_to_live_columns():
 
 def test_counts_match_direct_sql_and_pages():
     out = engine.records("pole_asset.asset_id.orphan", page_size=5)
-    direct = db.scalar('''SELECT count(*) FROM pole_asset p JOIN sites s ON s.id = p.site_id AND s."isDelete" IS NOT TRUE
-        JOIN assets a ON a.id = p.asset_id AND a."isDelete" IS NOT TRUE WHERE NOT EXISTS
-        (SELECT 1 FROM asset_connections c WHERE c."isDelete" IS NOT TRUE AND p.asset_id IN (c.from_asset_id, c.to_asset_id))''')
+    direct = db.scalar(f'''SELECT count(*) FROM pole_asset p JOIN sites s ON s.id = p.site_id AND s."isDelete" IS NOT TRUE
+        JOIN assets a ON a.id = p.asset_id AND a."isDelete" IS NOT TRUE WHERE NOT {network.POLE_CONNECTED}''')
     assert out["total"] == direct and len(out["rows"]) == 5
     assert out["rows"][0]["record_id"] != engine.records("pole_asset.asset_id.orphan", page=2, page_size=5)["rows"][0]["record_id"]
 
