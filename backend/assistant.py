@@ -1,20 +1,13 @@
-"""
-Conversation orchestrator.
-
-  1. LLM agent (if ANTHROPIC_API_KEY is configured): Claude calls typed tools (entity lookup, network summaries,
-     validated read-only SQL, diagram) and writes the answer. Every number must come from a tool result.
-  2. Rule engine (always available, also the fallback): deterministic intent routing over the same network
-     functions, plus the schema-aware nl2sql engine for generic counting/grouping questions.
-
-Both paths share the same tools, so answers are always computed from live database rows.
-"""
+"""Route chat to local reference, calculation, reporting, command and model tools."""
 import json
 import logging
 import re
 import uuid
 from cachetools import TTLCache
 
-from . import config, db, geo, hierarchy, llm, local_llm, network as net, schema_ctx, spelling, sqlguard
+from . import config, db, geo, hierarchy, llm, local_llm, network as net, schema_ctx, spelling, sqlguard, specialists, substation_chat, pole_conditions, asset_reports
+from .dq import chat as dq_chat
+from .agents import memory as agent_memory, orchestrator
 
 log = logging.getLogger("msedcl.assistant")
 
@@ -48,7 +41,7 @@ def to_english_keywords(text: str) -> str:
 T = {  # rule-engine answer templates
     "overview": {"en": "**{name}** — {feeders} feeders, {dtcs} DTCs, {poles} poles ({ht} HT, {lt} LT, {both} HT+LT, {unk} unspecified).",
                  "mr": "**{name}** — {feeders} फीडर, {dtcs} डीटीसी, {poles} खांब ({ht} एचटी, {lt} एलटी, {both} एचटी+एलटी, {unk} अनिर्दिष्ट)."},
-    "connected": {"en": "{c} poles are connected to the network and {o} are orphans (no live connection).",
+    "connected": {"en": "{c} poles are connected to the network and {o} are orphans (no incoming or outgoing connections).",
                   "mr": "{c} खांब नेटवर्कशी जोडलेले आहेत आणि {o} खांब जोडणीविना (अनाथ) आहेत."},
     "feeders": {"en": "**{name}** has **{n}** feeders:", "mr": "**{name}** अंतर्गत **{n}** फीडर आहेत:"},
     "dtcs": {"en": "**{n}** DTCs under {scope}:", "mr": "{scope} अंतर्गत **{n}** डीटीसी आहेत:"},
@@ -196,7 +189,7 @@ Rules:
 - Prefer the dedicated network tools; use run_sql for anything else. Use the schema below; do not guess column names (use describe_table). Always exclude soft-deleted rows as described.
 - For "diagram / graph / complete network" requests call show_diagram, then summarise the counts.
 - For "map / location / on the map" requests call show_map with the most specific id (dtc_id, else feeder_id, else substation_id) and summarise its stats. Never describe a connection that is not in the data; poles without a connection record are "unknown", not "disconnected by distance".
-- Mention caveats from the data (e.g. poles with unspecified HT/LT, poles at soft-deleted sites are excluded, orphan = no live connection).
+- Mention caveats from the data (e.g. poles with unspecified HT/LT, poles at soft-deleted sites are excluded, orphan = no incoming or outgoing connections. Avoid the word "live" when describing connections).
 - Reply in the user's language (English or Marathi). Keep asset names, codes and NINs exactly as in the data. Be concise; use short bullet lists. Do not paste raw JSON.
 - Conversation context: the user may ask follow-ups ("and its feeders?"); use the entities listed under CONTEXT.
 """
@@ -214,10 +207,9 @@ def llm_answer(message: str, session: dict, out: dict):
     if ctx:
         hint = "\n\nCONTEXT (entities from earlier in this conversation): " + json.dumps(
             {k: v for k, v in ctx.items() if k in ("substation", "feeder", "dtc")}, ensure_ascii=False)
-    called = {"n": 0}
+    successful = []
 
-    def exec_tool(name, args):
-        called["n"] += 1
+    def dispatch(name, args):
         if name == "find_entity":
             r = tool_find_entity(args)
             if r.get("matches"):
@@ -260,10 +252,17 @@ def llm_answer(message: str, session: dict, out: dict):
             return {"columns": schema_ctx.describe_table(args.get("table", ""))}
         return {"error": f"unknown tool {name}"}
 
+    def exec_tool(name, args):
+        result = dispatch(name, args)
+        if "error" not in result and name != "describe_table":
+            successful.append(name)
+        return result
+
     msgs = (session["history"][-8:] if follow else []) + [{"role": "user", "content": message + hint}]
     text = llm.run_agent(build_system(), TOOLS, msgs, exec_tool)
-    if called["n"] == 0 and re.search(r"\d", text):
-        raise RuntimeError("LLM answered with numbers without querying the database")   # anti-fabrication guard
+    if not successful:
+        raise RuntimeError("No successful data tool call")
+    out["evidence"] = specialists.evidence("Network AI", "Anthropic with database tools", successful)
     return text
 
 
@@ -280,7 +279,10 @@ def _kinds_in(text: str):
 REQ_LEADS = {"show", "list", "all", "the", "of", "many", "count", "give", "me", "find", "total", "number", "which", "each", "every",
              "ht", "lt", "connected", "get", "display", "any", "are", "is", "what", "how", "a", "an", "no", "my", "these", "those", "and"}
 NARROW_WORD = {"dtc": r"\b(?:dtc|transformer)\b", "feeder": r"\bfeeder\b", "substation": r"\b(?:sub[- ]?station|s/s)\b"}
-FOLLOW_UP = re.compile(r"\b(this|that|these|those|same|its|their|above|previous|selected|current)\b|^\s*(and|also|what about|how about)\b", re.I)
+# a real back-reference names what it points at ("this feeder", "those poles", "its DTCs"); a bare "that"/"which" is usually
+# a relative pronoun ("poles that have no NIN") and must NOT pull in an earlier question's scope
+FOLLOW_UP = re.compile(r"\b(this|that|these|those|the same|selected|current|above|previous|said)\s+(sub[- ]?stations?|s/s|feeders?|dtcs?|transformers?|poles?|ones?|network|area|scope|assets?)\b"
+                       r"|\b(its|their)\b|^\s*(and|also|what about|how about)\b", re.I)
 
 
 def find_scope(text: str, ctx: dict):
@@ -291,7 +293,7 @@ def find_scope(text: str, ctx: dict):
     # "dtcs in X" -> X is a feeder or substation
     # ... but only when the noun is the thing asked for ("dtcs in X", "show feeder in X"), not the end of a name ("water works feeder in X")
     req = None                                   # the requested noun: "feeder", "dtc" or "pole" (singular or plural)
-    for m in re.finditer(r"(?:^|(\S+)\s+)(feeders|dtcs|poles|feeder|dtc|pole)\s+(?:in|of|under|for|from|on|at)\b", text):
+    for m in re.finditer(r"(?:^|(\S+)\s+)(feeders|dtcs|poles|feeder|dtc|pole)\s+(?:(?:are|is)\s+(?:there\s+)?|exists?\s+|present\s+|available\s+)?(?:in|of|under|for|from|on|at)\b", text):
         prev = (m.group(1) or "").lower()
         if m.group(2).endswith("s") or not prev or prev in REQ_LEADS:
             req = m.group(2)
@@ -405,6 +407,26 @@ def _unmatched(what, word, ctx, lang):
     return msg
 
 
+def _has_condition(text):
+    """A filter the fixed answers cannot honour. "where is X" and "that are in X" only locate something."""
+    plain = re.sub(r"\bwhere (?:is|are)\b|\bwhere (?:the )?poles (?:is|are)\b|\b(?:that|which) (?:is|are) (?=(?:in|under|on|of|at)\b)", " ", text)
+    return bool(COND_WORDS.search(plain))
+
+
+def _unsupported_filter(out):
+    out["evidence"] = specialists.evidence("Network queries", "No verified result",
+        ["Could not apply the requested filter"], ["Show pole condition breakdown", "Count HT poles taller than 9 m"])
+    return ("I couldn't verify this filter against the database. Please specify the field, value and scope. "
+            "For example, try **Count HT poles taller than 9 m**.")
+
+
+def _filtered_query(out, scoped):
+    if config.LLM_PROVIDER != "ollama" or not local_llm.available():
+        return _unsupported_filter(out)
+    out.update(prefer_llm=True, llm_no_ctx=not scoped)
+    return None
+
+
 def rule_answer(message: str, lang: str, session: dict, out: dict):
     text = _rule_answer(message, lang, session, out)
     note = out.pop("note", None)
@@ -424,6 +446,10 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
             return r
 
     kind, ents, ambiguous = find_scope(text, ctx)
+    ref = re.search(r"\b(?:this|that|the same|selected|current)\s+(feeder|dtc|transformer|sub[- ]?station)\b", text)
+    if ref and not ents:                  # "this feeder" but nothing was selected earlier: ask, never widen to the whole network
+        k = {"transformer": "DTC"}.get(ref.group(1), "substation" if ref.group(1).startswith("sub") else ref.group(1))
+        return f"No {k} has been selected in this conversation yet. Tell me which one (name or code), e.g. \"how many poles in 11KV CHETNA feeder\"."
 
     # underground cables: whole database, or the substation / feeder / DTC named in this message
     if UG_WORDS.search(text) and not ambiguous:
@@ -453,6 +479,10 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
     wants_hier = re.search(r"\b(hierarchy|complete|end[- ]to[- ]end|last (connected )?pole|full network|entire|everything)\b", text)
 
     # ---- no named entity: dashboard-style totals or generic engine
+    # a condition the fixed totals cannot honour ("more than 5 feeders", "poles that have ...", "older than") goes to the SQL path
+    # rather than being answered with an unfiltered total
+    if not ents and (_has_condition(text) or ATTR_WORDS.search(text)) and not (wants_map or wants_diagram or wants_hier or wants_issues):
+        return _filtered_query(out, scoped=False)
     if not ents:
         if wants_map or wants_diagram or wants_issues or wants_hier:
             return t("need_entity", lang)
@@ -492,10 +522,9 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
     # attribute filters / aggregates the fixed intents don't model -> let the local model write the SQL, with the entity as context
     own_words = set(net._norm(ent["name"]))
     rest = " ".join(w for w in re.findall(r"\S+", text) if re.sub(r"\W", "", w) not in own_words)
-    if (ATTR_WORDS.search(rest) and not session.get("_rules_only") and config.LLM_PROVIDER == "ollama"
-            and not (wants_map or wants_diagram or wants_issues or wants_hier) and local_llm.available()):
-        out["prefer_llm"] = True
-        return None
+    if (ATTR_WORDS.search(rest) or _has_condition(rest)) and not (wants_map or wants_diagram or wants_issues or wants_hier):
+        out["filter_kind"] = kind
+        return _filtered_query(out, scoped=True)
     if sid:
         info = net.substation_info(sid)
         if info:
@@ -547,7 +576,7 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
             return t("need_entity", lang)
         r = net.substation_issues(sid)
         lines = [t("issues", lang, name=r["substation"])]
-        labels = {"orphan_poles": "Orphan poles (no live connection)", "poles_not_linked_to_feeder_or_dtc": "Poles linked to neither feeder nor DTC",
+        labels = {"orphan_poles": "Orphan poles (no incoming or outgoing connections)", "poles_not_linked_to_feeder_or_dtc": "Poles linked to neither feeder nor DTC",
                   "dtcs_without_poles": "DTCs with no poles assigned", "dtcs_without_transformer_asset": "DTCs without a transformer asset",
                   "dtcs_without_feeder": "DTCs without a feeder", "feeders_without_dtc": "Feeders with no DTC",
                   "deleted_connections_touching_substation": "Deleted (soft) connections touching this substation"}
@@ -583,7 +612,7 @@ def _rule_answer(message: str, lang: str, session: dict, out: dict):
             return (f"DTC **{d0['name']}** (code {d0['code']}, feeder {d0['feeder']}) has no transformer asset in the database, "
                     "so the HT pole feeding it cannot be determined from recorded connections.")
         if not fb:
-            return (f"No live connection record joins DTC **{d0['name']}** (code {d0['code']}, feeder {d0['feeder']}) to an HT pole, "
+            return (f"No connection record joins DTC **{d0['name']}** (code {d0['code']}, feeder {d0['feeder']}) to an HT pole, "
                     "so the database does not say which HT pole feeds it.")
         out["table"] = _tbl(["HT pole NIN", "pole no", "kind", "latitude", "longitude"], [[x["nin"], x["pole_no"], x["kind"], x["lat"], x["lon"]] for x in fb])
         res = _map_payload(d0["sub_station_id"], None, ent["id"], session)
@@ -764,6 +793,9 @@ def _rank_answer(kind, ent, sid, text, kinds, out):
             f"{'has' if len(top) == 1 else 'have'} the {word} {label}: **{n_(best)}**.")
 
 
+COND_WORDS = re.compile(r"\b(more|less|fewer|greater|higher|lower|older|newer|larger|smaller|bigger) than\b|\b(at least|at most|exceed\w*|equal to|between|"
+                        r"having|whose|that (?:have|has|are|is|do|does)|which (?:have|has|do|does)|where|with (?:more|less|no|zero|over|under)|"
+                        r"(?:over|under|above|below) \d+)\b")
 ATTR_WORDS = re.compile(r"\b(rusted|rust|damaged|broken|bend|bent|leaning|tilt\w*|good|bad|poor|condition|height|tall|metres?|meters?|"
                         r"structure|material|average|avg|mean|sum|maximum|minimum|oldest|newest|installed|installation|year|capacity|kva|"
                         r"phase|make|manufacturer|rsj|psc|rail|steel|cement|earth\w*|stay|guarding|cross[- ]?arm|insulator|street ?light)\b")
@@ -807,8 +839,8 @@ def _pole_answer(ident: str, session: dict, out: dict):
     return (f"**{p['kind']} pole {p['nin']}**" + (f" (painted no. {p['pole_no']})" if p["pole_no"] else "") +
             f"\nPosition in the network: {place}"
             f"\nType: {p['pole_type'] or '–'} · structure: {p['pole_structure'] or '–'} · height: {p['pole_height'] or '–'} m · condition: {p['pole_condition'] or '–'} · voltage: {p['voltage_level'] or '–'}"
-            f"\nLocation (lat, lon): {loc}"
-            f"\nLive connections: **{len(nb)}**" + ("" if nb else " (no connection record — connection unknown)") +
+            f"\nLocation (lat, lon): {loc}" +
+            f"\nConnections: **{len(nb)}**" + ("" if nb else " (no connection record — connection unknown)") +
             (("\nFeeds DTC: " + ", ".join(f"**{x['name']}** ({x['code']})" for x in p["feeds_dtcs"])) if p["feeds_dtcs"] else ""))
 
 
@@ -871,16 +903,35 @@ def _filters_text(sql: str) -> str:
         import sqlglot
         tree = sqlglot.parse_one(sql, read="postgres")
         conds = [w.this.sql(dialect="postgres") for w in tree.find_all(sqlglot.exp.Where)]
+        conds += ["HAVING " + h.this.sql(dialect="postgres") for h in tree.find_all(sqlglot.exp.Having)]
     except Exception:
         return ""
     return ("\n_Filters applied: " + " · ".join(f"`{c[:200]}`" for c in conds) + "_") if conds else "\n_No filter: computed over all matching records._"
 
 
-def local_sql_answer(message: str, session: dict, out: dict, strict: bool = False):
+def _repair_having_alias(sql: str, error: str):
+    """Small models write HAVING feeder_count > 5 (an output alias); PostgreSQL needs the expression. Rewrite it, nothing else."""
+    m = re.search(r'column "(\w+)" does not exist', error or "")
+    if not m or not re.search(r"\bHAVING\b", sql, re.I):
+        return None
+    alias = m.group(1)
+    d = re.search(r"((?:COUNT|SUM|AVG|MIN|MAX)\s*\((?:[^()]|\([^()]*\))*\))\s+AS\s+" + re.escape(alias) + r"\b", sql, re.I)
+    if not d:
+        return None
+    head, _, tail = re.split(r"(\bHAVING\b)", sql, maxsplit=1, flags=re.I)
+    return head + "HAVING" + re.sub(r"\b" + re.escape(alias) + r"\b", lambda _: d.group(1), tail)
+
+
+def local_sql_answer(message: str, session: dict, out: dict, strict: bool = False, use_ctx=None):
     """Local model writes SQL -> sqlguard + sanity checks -> read-only execution -> answer built from the rows (one retry).
     strict=True: return None instead of an apology so the caller can fall back to the rule engine.
     Conversation context is given to the model only when the question refers back to it ("this feeder", "its poles")."""
-    use_ctx = strict or FOLLOW_UP.search(message)
+    if use_ctx is None:
+        use_ctx = strict or FOLLOW_UP.search(message)
+    # A previous feeder and a newly selected DTC can have unrelated IDs.
+    if strict and out.get("filter_kind"):
+        kind = out["filter_kind"]
+        session = {"ctx": {kind: session["ctx"][kind]}}
     ctx = _ctx_text(session) if use_ctx else ""
     ctx_ids = {v["id"] for k, v in session["ctx"].items() if k in ("substation", "feeder", "dtc") and v} if use_ctx else set()
     sql = local_llm.generate_sql(message, ctx)
@@ -889,16 +940,29 @@ def local_sql_answer(message: str, session: dict, out: dict, strict: bool = Fals
     if not sql:
         return ("That question can't be answered from the network database (or I couldn't map it to its tables). "
                 "Ask about substations, feeders, HT/LT poles, DTCs, connections, counts or locations.")
-    problem = _sql_problems(sql, message, ctx_ids)
+
+    def check(candidate):
+        issue = _sql_problems(candidate, message, ctx_ids)
+        if issue or not strict:
+            return issue
+        return specialists.check_filter(candidate, message, ctx_ids, out.get("filter_kind"))
+
+    problem = check(sql)
     r = {"error": problem} if problem else run_user_sql(sql)
+    if "error" in r and not problem:
+        fixed = _repair_having_alias(sql, r["error"])
+        if fixed and not check(fixed):
+            r2 = run_user_sql(fixed)
+            if "error" not in r2:
+                r, sql = r2, fixed
     if "error" in r:
         sql2 = local_llm.generate_sql(message, ctx, previous_sql=sql, error=r["error"])
-        problem = _sql_problems(sql2, message, ctx_ids) if sql2 else None
+        problem = check(sql2) if sql2 else None
         r = ({"error": problem} if problem else run_user_sql(sql2)) if sql2 else r
     if "error" in r and strict:
         return None
     if "error" in r:
-        return f"I couldn't build a valid query for that question ({r['error'][:160]}). Please rephrase it or name the substation / feeder / DTC."
+        return "I couldn't build a valid query for that question. Please rephrase it or name the substation, feeder or DTC."
     out["generic_sql"] = r["sql"]
     scope = [f"{k} **{v['name']}**" for k, v in session["ctx"].items()
              if k in ("substation", "feeder", "dtc") and v and use_ctx and re.search(rf"\b{v['id']}\b", r["sql"])]
@@ -924,7 +988,7 @@ def _conn_note(d, lang):
         return "\nNo transformer asset is recorded for this DTC, so physical connectivity to it cannot be verified."
     scope = "" if d["total"] <= len(d["poles"]) else f" (of the {len(d['poles'])} listed)"
     return (f"\nPhysical connectivity{scope}: {c.get('connected', 0)} connected to the DTC's transformer, "
-            f"{c.get('disconnected', 0)} disconnected from it, {c.get('orphan', 0)} orphan (no live connection).")
+            f"{c.get('disconnected', 0)} disconnected from it, {c.get('orphan', 0)} orphan (no incoming or outgoing connections).")
 
 
 def _feeder_of(dtc_id):
@@ -1004,30 +1068,59 @@ def answer(message: str, session_id: str | None = None, user: dict | None = None
     out = {}
     mode = "rules"
 
-    if SQL_REQUEST.search(message) and session["last_sql"]:
+    if SQL_REQUEST.search(message) and session["last_sql"] and not SENSITIVE.search(message):
         sql = session["last_sql"]
         text = ("The SQL behind my previous answer:\n\n" + "\n\n".join(f"```sql\n{s}\n```" for s in sql) +
                 "\n\nTables used: " + ", ".join(_tables_of(sql)))
-        return {"session_id": sid, "language": lang, "mode": "info", "answer": text, "table": None, "diagram": None, "map": None,
+        return {"session_id": sid, "language": lang, "mode": "info", "evidence": specialists.evidence("Query history", "Previous answer", ["Replayed stored SQL"]), "answer": text, "table": None, "diagram": None, "map": None,
                 "sql": sql, "tables": _tables_of(sql)}
 
     if SENSITIVE.search(message):
-        return {"session_id": sid, "language": lang, "mode": "refused", "table": None, "diagram": None, "map": None, "sql": [], "tables": [],
+        return {"session_id": sid, "language": lang, "mode": "refused", "evidence": specialists.evidence("Privacy check", "Access policy", ["Sensitive topic blocked"]), "table": None, "diagram": None, "map": None, "sql": [], "tables": [],
                 "answer": "I can't help with that: user accounts, passwords, OTPs, login sessions, tokens and personal contact details are "
                           "deliberately blocked. I only answer questions about the electrical network (substations, feeders, DTCs, poles, connections)."}
 
-    _fresh_data()
-    message, fixes = spelling.correct(message)
-    text = None
-    # edits (preview -> confirm), undo/redo/history and network/GIS analysis commands
-    try:
-        text = commands.handle(message, session, user, out)
-    except Exception as e:
-        log.exception("command error")
-        out.clear()
-        text = f"I hit an error while running that command: {str(getattr(e, 'orig', e)).splitlines()[0][:200]}. Nothing was changed."
-    if text is not None:
-        mode = "command"
+    fixes = []
+    direct = specialists.calculate(message) or specialists.knowledge(message, lang)
+    if direct:
+        text, out["evidence"] = direct
+        mode = "specialist"
+    else:
+        try:
+            _fresh_data()
+            text = orchestrator.handle(message, session, user, out, find_scope)
+            if text is not None:
+                mode = "agents"
+            if text is None:
+                text = asset_reports.answer(message, session, out, find_scope)
+            if text is None:
+                text = pole_conditions.direct_links(message, session, out, find_scope)
+            if text is None:
+                text = pole_conditions.image_answer(message, session, out, find_scope)
+            if text is None:
+                text = pole_conditions.answer(message, session, out, find_scope)
+            if text is None:
+                text = dq_chat.answer(message, session, out, find_scope)
+            if text is None:
+                text = substation_chat.answer(message, session, out)
+            else:
+                session.pop("station_profile", None)
+            if text is None:
+                session.pop("station_profile", None)
+                text = specialists.report(message, out)
+            if text is not None:
+                mode = mode if mode == "agents" else "report"
+            else:
+                message, fixes = spelling.correct(message)
+                text = commands.handle(message, session, user, out)
+                if text is not None:
+                    mode = "command"
+        except Exception:
+            log.exception("network tool error")
+            out.clear()
+            mode = "unavailable"
+            text = ("The network tool could not complete the request. Check database availability. "
+                    "If you submitted a change, check its history before retrying. Electrical concepts and calculations are still available.")
     if text is None and config.LLM_ENABLED:
         try:
             text = llm_answer(message, session, out)
@@ -1042,11 +1135,14 @@ def answer(message: str, session_id: str | None = None, user: dict | None = None
             text = rule_answer(message, lang, session, out)
         except Exception as e:
             log.exception("rule engine error")
-            text = f"I hit a database error while answering: {str(getattr(e, 'orig', e)).splitlines()[0][:200]}"
+            mode = "unavailable"
+            out.clear()
+            text = "I couldn't retrieve the requested network records. Please check the database connection and the asset name."
     if text is None and config.LLM_PROVIDER == "ollama" and local_llm.available():
         prefer = out.pop("prefer_llm", False)
+        no_ctx = out.pop("llm_no_ctx", False)
         try:
-            text = local_sql_answer(message, session, out, strict=prefer)
+            text = local_sql_answer(message, session, out, strict=prefer, use_ctx=False if no_ctx else None)
             note = out.pop("note", "")
             text = text + note if text and note else text
             mode = f"local LLM ({config.OLLAMA_MODEL}) → SQL"
@@ -1054,19 +1150,17 @@ def answer(message: str, session_id: str | None = None, user: dict | None = None
             log.warning("local LLM failed: %s: %s", type(e).__name__, str(e)[:200])
             text = None if prefer else ("The local language model did not respond in time, and the rule engine has no matching question type. "
                                         "Try naming a substation, feeder, DTC or pole, e.g. \"HT poles of 11KV CHETNA feeder\".")
-        if text is None and prefer:            # model could not do it: answer what the rule engine can, without the attribute filter
-            session["_rules_only"] = True
-            try:
-                out.clear(); db.start_trace()
-                text = rule_answer(message, lang, session, out)
-                mode = "rules"
-                if text:
-                    text += "\n\n_Note: the condition/attribute in your question could not be applied automatically; the figures above are unfiltered._"
-            finally:
-                session.pop("_rules_only", None)
+        if text is None and prefer:
+            out.clear()
+            text = _unsupported_filter(out)
+            mode = "rules"
+    if mode.startswith("local LLM") and not out.get("generic_sql"):
+        out["evidence"] = specialists.evidence("Network queries", "No verified result",
+            [f"No usable query from {config.OLLAMA_MODEL}"], ["Electrical concepts", "Show pole condition breakdown"])
     if text is None:
-        from nl2sql import SUGGESTIONS
-        text = SUGGESTIONS + "\n• Show the complete diagram of substation 33KV PANNALALNAGAR\n• Identify orphan poles in 33KV PANNALALNAGAR"
+        mode = "clarify"
+        text = ("I couldn't match that question to a network query or an electrical reference. "
+                "Include an asset name, a field and a condition, or ask for **electrical concepts**.")
 
     if fixes:
         text = "_(read as: " + ", ".join(f"{a} → {b}" for a, b in fixes) + ")_\n\n" + text
@@ -1080,7 +1174,28 @@ def answer(message: str, session_id: str | None = None, user: dict | None = None
     session["last_sql"] = seen[-6:]
     session["history"] += [{"role": "user", "content": message}, {"role": "assistant", "content": text}]
     session["history"] = session["history"][-12:]
-    return {"session_id": sid, "language": lang, "mode": mode, "answer": text, "table": out.get("table"),
+    if "evidence" not in out:
+        label = {"command": "Network operations", "clarify": "Guide", "unavailable": "Network tools"}.get(mode, "Network queries")
+        source = "No verified result" if mode in ("clarify", "unavailable") else (
+            "PostgreSQL query trace" if seen else "Application rules and session context")
+        steps = [mode]
+        if fixes:
+            steps.append("Applied spelling corrections")
+        if out.get("pending"):
+            steps.append("Preview only")
+        if out.get("refresh"):
+            steps.append("Change recorded")
+        if len(seen) > 6:
+            steps.append("Showing the last six distinct SQL statements")
+        out["evidence"] = specialists.evidence(label, source, steps,
+            ["Electrical concepts", "Show pole condition breakdown"] if mode in ("clarify", "unavailable") else [])
+    steps = out.get("agents") or [{"agent": orchestrator.attribute(message, out, mode), "action": mode,
+                                   "status": "failed" if mode == "unavailable" else "ok"}]
+    agent_memory.record({"message": message[:200], "session": sid[:8], "queries": len(db.get_trace()), "files": out.get("files"),
+                         "issues": sum(s.get("issues", 0) for s in steps),
+                         "steps": [{"agent": s["agent"], "action": s["action"], "status": s["status"], "ms": s.get("duration_ms")} for s in steps]})
+    return {"session_id": sid, "agents": out.get("agents"), "files": out.get("files"), "language": lang, "mode": mode, "evidence": out["evidence"], "answer": text, "table": out.get("table"),
             "diagram": out.get("diagram"), "map": out.get("map"), "hierarchy": out.get("hierarchy"), "sql": seen[-6:], "tables": _tables_of(seen[-6:]),
+            "change": out.get("change"), "saved_txn": out.get("saved_txn"), "resolved_preview": out.get("resolved_preview"),
             "pending": out.get("pending"), "refresh": out.get("refresh", False), "user": {k: user.get(k) for k in ("username", "role", "authenticated")},
             "context": {k: v for k, v in session["ctx"].items() if k in ("substation", "feeder", "dtc")}}

@@ -80,13 +80,13 @@ def substation_hierarchy(sid: int):
             "substation_poles": {"total": summ["poles"]["total"], "connected": summ["poles_connected"], "orphan": summ["poles_orphan"],
                                  "not_linked_to_feeder_or_dtc": summ["poles_unlinked"]},
             "notes": ["HT poles = HT and HT+LT poles on the feeder line that are not assigned to a DTC.",
-                      "A DTC is linked to an HT pole only when a live connection record joins that pole to the DTC's transformer asset.",
+                      "A DTC is linked to an HT pole only when a connection record joins that pole to the DTC's transformer asset.",
                       "LT poles of a DTC = LT and HT+LT poles assigned to it (sites.dtc_id)."]}
 
 
 _POLE_COLS = f"""p.id AS pole_id, p.asset_id, p.nin, p.painted_pole_number AS pole_no, {net.KIND} AS kind, p.pole_type, p.pole_structure,
        p.pole_condition, p.pole_height, p.voltage_level, a.latitude, a.longitude,
-       (SELECT count(*) FROM asset_connections c WHERE {net.ACTIVE_CONN} AND (c.from_asset_id = p.asset_id OR c.to_asset_id = p.asset_id)) AS connections"""
+       {net.POLE_CONNECTION_COUNT} AS connections"""
 
 # DTCs whose transformer asset has a live connection to the pole (transformer matched on nin, else through its site)
 _FED_DTCS = f"""(SELECT json_agg(DISTINCT jsonb_build_object('id', m2.id, 'name', COALESCE(m2.dtc_name, m2.display_name), 'code', m2.dtc_code))

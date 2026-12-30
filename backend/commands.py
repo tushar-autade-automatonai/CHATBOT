@@ -14,7 +14,7 @@ import re
 import httpx
 from fastapi import HTTPException
 
-from . import auth, config, db, edits, gis_analysis, graph, local_llm, network as net, validation, writedb
+from . import auth, config, db, edits, gis_analysis, graph, local_llm, network as net, topology, validation, writedb
 
 log = logging.getLogger("msedcl.commands")
 
@@ -59,7 +59,7 @@ def _preview(out, session, p, user):
     if p.get("map") and p["map"].get("asset_id"):
         a = graph.get().nodes.get(p["map"]["asset_id"])
         if a and a.get("substation_id"):
-            out["map"] = {"substation_id": a["substation_id"], "focus_asset_id": p["map"]["asset_id"], "name": "proposed change",
+            out["map"] = {"substation_id": a["substation_id"], "focus_asset_id": p["map"]["asset_id"], "name": "proposed change", "proposed": True,
                           "compare": p["map"] if p["map"].get("after") else None}
     return _preview_text(p, user)
 
@@ -164,6 +164,45 @@ def _target(text):
         if not re.search(r"\d", ident):          # pole identifiers (NIN, number, PL123, asset id) always contain a digit
             return None, None
     return m.group(1), ident
+
+
+def _pole_move(text, session, user, out):
+    """Open the map editor, or preview a measured displacement from the stored GPS point."""
+    q = " ".join(text.strip(" .!?").split())
+    if re.fullmatch(r"(?:how (?:can|do) i |help )?(?:move|drag|relocate|reposition) (?:a |the )?poles?(?: on (?:the )?(?:gis )?map)?", q, re.I):
+        return ("Select a pole on the **GIS map**, choose **Move pole**, drag the yellow marker and review the preview. "
+                "Choose **Confirm & save** or **Cancel**. Use **Undo** to restore a saved change.\n"
+                "Try **Move pole asset 68 on map** or **Shift pole asset 68 by 5 metres east**. Replace 68 with your asset ID.")
+    match = re.fullmatch(
+        r"(?:please )?(?:move|shift|drag|relocate|reposition|change the position of) (?:the )?"
+        r"(?:ht |lt )?pole " + IDENT +
+        r"(?: (?:by )?(\d{1,7}(?:\.\d+)?)\s*(?:metres?|meters?|m) (?:towards? )?"
+        r"(north|south|east|west|north[ -]?east|north[ -]?west|south[ -]?east|south[ -]?west))?"
+        r"(?: on (?:the )?(?:gis )?map)?", q, re.I)
+    if not match or not re.search(r"\d", match[1]):
+        return None
+    pole, error = _pick_pole(match[1], out)
+    if error:
+        return error
+    aid = pole["asset_id"]
+    if not match[2]:
+        out["map"] = {"substation_id": pole["substation_id"], "focus_asset_id": aid,
+                      "name": f"Move pole #{aid}", "move_pole": True}
+        return (f"Open **Move pole #{aid} on map** and drag the yellow marker. "
+                "Review the new position before saving. You can cancel or undo a saved move.")
+    if pole["lat"] is None or pole["lon"] is None or (pole["lat"], pole["lon"]) == (0, 0):
+        return "This pole has no recorded position. Give both latitude and longitude."
+    distance = float(match[2])
+    if distance <= 0:
+        return "Give a distance greater than zero metres."
+    direction = re.sub(r"[ -]", "", match[3].lower())
+    bearing = ("north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest").index(direction) * 45
+    lat, lon = edits.destination(pole["lat"], pole["lon"], distance, bearing)
+    plan = edits.plan_move(aid, lat, lon, request_text=text, source="chat", user=user)
+    if plan.get("map", {}).get("before") != [pole["lat"], pole["lon"]]:
+        edits.cancel(plan.get("pending_id"))
+        return "The pole position changed. Request a new preview."
+    return _preview(out, session, plan, user)
 
 
 def _move(text, session, user, out):
@@ -363,13 +402,20 @@ def _llm_edit(text, session, user, out):
 # ------------------------------------------------------------------------------------------------ undo / redo / history
 def _undo_redo(text, session, user, out):
     m = re.fullmatch(r"\s*(force\s+)?(undo|revert|roll ?back|redo|re-?apply)\s*(?:my\s+|the\s+)?(?:last|latest|previous|recent)?\s*"
-                     r"(?:change|edit|modification|update|transaction|operation|txn)?\s*(?:id\s*)?#?([0-9a-f]{8}[0-9a-f-]{0,28})?\s*[.!]?\s*", text, re.I)
+                     r"((?:pole\s+)?(?:coordinates?|location|position|gps)\s+)?(?:change|edit|modification|update|transaction|operation|txn)?\s*(?:id\s*)?#?([0-9a-f]{8}[0-9a-f-]{0,28})?\s*[.!]?\s*", text, re.I)
     if not m:
         return None
-    force, verb, ref = bool(m.group(1)), m.group(2).lower(), m.group(3)
+    force, verb, moved, ref = bool(m.group(1)), m.group(2).lower(), m.group(3), m.group(4)
     redo = verb.startswith("re") and not verb.startswith("rev")
     if not user.get("authenticated"):
         return "Undo and redo need you to be signed in as an Editor or Administrator (top right)."
+    if moved and not ref and not redo:     # "coordinate update" must never undo some other kind of change
+        last = next((t for t in edits.history(actor=user["username"], limit=20) if t["state"] == "applied"), None)
+        if last is None:
+            return "You have no change to undo."
+        if not any({"latitude", "longitude"} & set(i["new_values"] or {}) for i in last["items"]):
+            return (f"Your last change is not a coordinate update: **{last['summary']}** (change `{str(last['txn_id'])[:8]}`). "
+                    "Nothing was undone. Say **undo** to reverse it anyway.")
     try:
         r = (edits.redo if redo else edits.undo)(ref or "last", user, force=force)
     except HTTPException as e:
@@ -379,6 +425,7 @@ def _undo_redo(text, session, user, out):
         if a and a.get("substation_id"):
             out["map"] = {"substation_id": a["substation_id"], "focus_asset_id": r["map"]["asset_id"], "name": "restored position", "compare": r["map"]}
     out["refresh"] = True
+    out["change"] = {"txn_id": r["txn_id"], "state": r["state"]}
     return (f"{'↪️ Redone' if redo else '↩️ Undone'}: **{r['summary']}** (change `{r['txn_id'][:8]}`, {r['rows']} row(s) restored"
             + (", **forced over later edits**" if r["forced"] else "") + f").\nSay **{'undo' if redo else 'redo'}** to reverse this.")
 
@@ -551,7 +598,7 @@ def _connectivity(text, session, user, out):
         return head + f"\n**{s['reversed_direction']}** connections are recorded pointing towards the source (from downstream to upstream)."
     items = [e for e in a["isolated"] if not kf or e["kind"] in (kf, "HT+LT")]
     out["table"] = _tbl(["asset id", "asset", "kind", "lat", "lon"], [[e["asset_id"], e["label"], e["kind"] or e["type"], e["lat"], e["lon"]] for e in items])
-    return head + f"\n**{len(items):,} disconnected {kf + ' ' if kf else ''}poles/DTCs** (no live connection record at all)."
+    return head + f"\n**{len(items):,} disconnected {kf + ' ' if kf else ''}poles/DTCs** (no connections within the selected network)."
 
 
 def _dtc_outgoing(text, session, user, out):
@@ -627,7 +674,10 @@ def _trace(text, session, user, out):
 
 def _validate(text, session, user, out):
     t = text.lower()
-    if not re.search(r"\b(missing attributes?|validat\w*|data quality|quality score|check (the )?(data|attributes|assets)|incorrect|invalid|data issues|"
+    ATTR = (r"nin|pole[ _]?(?:type|height|category|condition|structure|support|number)|voltage(?: level)?|installation date|"
+            r"earth(?:ing)?|cross[ -]?arm(?: type)?|insulator(?: type)?|number of stays|stays|gps|coordinates|latitude|longitude")
+    spec = re.search(rf"\b(?:no|without|missing|null|blank|empty|lack\w*)\s+({ATTR})\b|\b({ATTR})\s+(?:is |are |was )?(?:missing|null|blank|empty|not (?:recorded|filled|available))\b", t)
+    if not spec and not re.search(r"\b(missing attributes?|validat\w*|data quality|quality score|check (the )?(data|attributes|assets)|incorrect|invalid|data issues|"
                      r"duplicate nins?|missing nins?|missing (gps|coordinates|lat)|invalid gps|health report|network health|attribute check)\b", t):
         return None
     if re.search(r"\b(score|quality)\b", t) and re.search(r"\b(each|every|all|substation-?wise|per)\b.*\bsubstations?\b|\bsubstations? scores?\b", t):
@@ -646,6 +696,24 @@ def _validate(text, session, user, out):
                 f"Connectivity: {c['assets']:,} assets, {c['components']} section(s), {c['isolated_assets']} disconnected, {c['critical_cut_points']} critical cut points, "
                 f"{c['duplicate_connections']} duplicate connections, {c['cross_feeder_links']} cross-feeder links.")
     v = validation.validate(kind, sid, sample=100)
+    if spec:                                         # "poles with no NIN" / "pole type missing": the exact count for that attribute
+        what = (spec.group(1) or spec.group(2)).strip()
+        key = {"nin": "missing_nin", "gps": "missing_coordinates", "coordinates": "missing_coordinates",
+               "latitude": "missing_coordinates", "longitude": "missing_coordinates"}.get(what)
+        if key:
+            c = next((x for x in v["pole_checks"] if x["key"] == key), None)
+            cnt, rows_ = (c or {}).get("count", 0), (c or {}).get("assets", [])
+            out["table"] = _tbl(["asset id", "NIN", "kind", "lat", "lon"], [[x.get("asset_id"), x.get("nin"), x.get("kind"), x.get("lat"), x.get("lon")] for x in rows_], cnt > len(rows_))
+            out["map"] = _map_req(kind, sid, name, {"type": "validation"})
+            return f"**{cnt:,} poles** in {name} have {'no NIN' if key == 'missing_nin' else 'missing coordinates'} (of {v['poles']:,} live poles)." + (f" Showing {len(rows_)}." if cnt > len(rows_) else "")
+        col = re.sub(r"[ -]+", "_", what)
+        col = {"voltage": "voltage_level", "earth": "earth", "earthing": "earth", "stays": "number_of_stays", "crossarm": "cross_arm_type",
+               "cross_arm": "cross_arm_type", "cross_arm_type": "cross_arm_type", "insulator": "insulator_type", "pole_number": "pole_number"}.get(col, col)
+        m_ = next((x for x in v["missing_attributes"] if x["attribute"] == col), None)
+        if m_:
+            out["table"] = _tbl(["attribute", "poles missing it", "% of poles"], [[m_["attribute"], m_["missing"], m_["share"]]])
+            return f"**{m_['missing']:,} poles** in {name} have no **{col.replace('_', ' ')}** recorded ({m_['share']}% of {v['poles']:,} live poles)."
+        return f"This database has no recorded **{what}** attribute that I can check, so I won't guess. Checked attributes: " + ", ".join(x["attribute"] for x in v["missing_attributes"]) + "."
     found = [c for c in v["pole_checks"] + v["dtc_checks"] if c.get("count")]
     rows = []
     for c in found:
@@ -707,7 +775,8 @@ def _gis(text, session, user, out):
                  for x in e["trees_near_lines"]["items"]]
         out["table"] = _tbl(["basis", "finding", "asset / connection id", "NIN / span", "tree height m", "metres"], rows)
         th = e["thresholds"]
-        return (f"**Tree encroachment — {name}** (safety distance HT {th['ht_m']} m, LT {th['lt_m']} m)\n"
+        return ("Choose **Draw geofence** in the GIS tree overlay, click the corners, then select **Finish**.\n"
+                f"**Tree encroachment — {name}** (safety distance HT {th['ht_m']} m, LT {th['lt_m']} m)\n"
                 f"• **Database finding:** {e['survey_flagged_poles']['count']} poles recorded with tree encroachment by the field survey.\n"
                 f"• **GIS potential risk:** {e['spans_through_vegetation']['count']} line spans pass through mapped wooded/green areas (OpenStreetMap)."
                 + (f"\n• **GIS potential risk:** {e['trees_near_lines']['count']} trees within the safety distance of a line, {e['trees_near_poles']['count']} near poles."
@@ -794,11 +863,23 @@ def _feeder_wise(text, session, user, out):
 # ------------------------------------------------------------------------------------------------ entry
 def handle(message: str, session: dict, user: dict, out: dict):
     text = (message or "").strip()
+    pair = re.fullmatch(r"(?:check |validate )?(?:connect|wire|link) asset #?(\d+) (?:to|→|->) asset #?(\d+)[?.]?", text, re.I)
+    if pair:
+        error = topology.check_pair(graph.get(fresh=True), int(pair[1]), int(pair[2]), "connection")
+        if error:
+            return f"Blocked. {error}. Nothing was changed."
+        return "No prohibited direct connection found by the wiring checks. No connection was created."
+    error = topology.command_error(text)
+    if error:
+        return f"Blocked. {error}. Nothing was changed."
     # confirmation of a pending preview
     if not session.get("pending") and (YES.match(text) or NO.match(text)) and len(text) < 12:
         return "There is no proposed change waiting for confirmation."
     if session.get("pending") and (YES.match(text) or NO.match(text)):
         pid = session.pop("pending")
+        if not edits.get_pending(pid):
+            return "That preview has already been handled or expired. Check Changes & Undo for saved edits."
+        out["resolved_preview"] = pid
         if NO.match(text):
             edits.cancel(pid)
             return "Cancelled — nothing was changed."
@@ -806,11 +887,13 @@ def handle(message: str, session: dict, user: dict, out: dict):
             r = edits.confirm(pid, user)
         except HTTPException as e:
             if e.status_code in (401, 403):
+                out.pop("resolved_preview", None)
                 session["pending"] = pid           # keep it: the user can sign in and say yes again
             return f"Not saved: {_http_msg(e)}"
         except writedb.EditingUnavailable as e:
             return str(e)
         out["refresh"] = True
+        out["saved_txn"] = r["txn_id"]
         if r.get("map") and r["map"].get("asset_id"):
             a = graph.get().nodes.get(r["map"]["asset_id"])
             if a and a.get("substation_id"):
@@ -819,7 +902,7 @@ def handle(message: str, session: dict, user: dict, out: dict):
                 + (f"\nBackup of the original rows: `{r['backup_file']}`." if r.get("backup_file") else "")
                 + "\nSay **undo** to reverse it.")
     try:
-        for fn in (_undo_redo, _history, _compare, _remove_conn, _mapping, _bulk, _move, _set_attr):
+        for fn in (_undo_redo, _history, _compare, _remove_conn, _mapping, _bulk, _pole_move, _move, _set_attr):
             r = fn(text, session, user, out)
             if r:
                 return r

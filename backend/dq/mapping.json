@@ -1,0 +1,24 @@
+{
+  "_comment": "Edit this file to correct how Excel sheets and attributes map to database tables and columns. Anything not listed is matched by name.",
+  "sheets": {"SUB STATION": "sub_stations", "DISTRIBUTION TRANSFORMER": "distribution_transformer_master", "pole": "pole_asset",
+             "PRIMARYMETER": "meter", "LINE": "lines"},
+  "attributes": {
+    "*": {"creationuser": "created_by", "datecreated": "created_at", "datemodification": "updated_at", "lastmodifiedby": "updated_by",
+          "region": "region_id", "zone": "zone_id", "circle": "circle_id", "division": "division_id", "subdivision": "sub_division_id"},
+    "sub_stations": {"substationcode": "code", "substationname": "name", "substationowner": "owner",
+                     "substationdateofcommissioning": "commissioning_date", "numberofincomingfeederlines": "incoming_feeders_count",
+                     "numberofoutgoingfeederlines": "outgoing_feeders_count", "substationstructuremountingtype": "mounting_type"},
+    "distribution_transformer_master": {"capacitykva": "capacity", "highvoltagesidevoltskv": "high_voltage_side_kv",
+                                        "lowvoltagesidevolts": "low_voltage_side_volts_kv", "dtcname": "dtc_name", "dtccode": "dtc_code"},
+    "pole_asset": {"polenumberid": "pole_number_id", "shareddoublesupply": "shared_double_supply", "noofcircuits": "no_of_circuits", "nextpoleid": null}
+  },
+  "table_words": {
+    "pole_asset": ["pole", "poles", "poles_pole", "pole asset", "pole_asset"],
+    "sub_stations": ["substation", "substations", "sub station", "sub stations"],
+    "distribution_transformer_master": ["dtc", "dtcs", "distribution transformer", "distribution transformers"],
+    "feeders": ["feeder", "feeders"],
+    "assets": ["asset", "assets"],
+    "asset_connections": ["connection", "connections", "asset_connections"],
+    "sites": ["site", "sites"]
+  }
+}

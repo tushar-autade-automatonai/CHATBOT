@@ -17,6 +17,7 @@ from . import config
 ROLES = ("viewer", "editor", "admin")
 RANK = {r: i for i, r in enumerate(ROLES)}
 ANON = {"username": "anonymous", "display_name": "Anonymous viewer", "role": "viewer", "authenticated": False}
+LOCAL = {"username": "local", "display_name": "Local user", "role": "admin", "authenticated": True, "auth_disabled": True}
 
 
 def hash_password(pw: str, iterations: int = 260000) -> str:
@@ -81,6 +82,8 @@ def _live_role(username: str):
 
 def current_user(authorization: str | None = Header(default=None)):
     """FastAPI dependency. Always returns a user; anonymous callers are viewers."""
+    if config.AUTH_DISABLED:
+        return dict(LOCAL)
     if not authorization or not authorization.lower().startswith("bearer "):
         return dict(ANON)
     u = read_token(authorization[7:].strip())

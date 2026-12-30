@@ -34,11 +34,43 @@ async function req(path, opts = {}) {
 }
 const post = (path, body) => req(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
 
+// Same answer as /api/chat, with a progress event for each agent step. Never re-sent on failure: it may have saved a change.
+async function chatStream(message, session_id, onEvent) {
+  const t = session.token()
+  const r = await fetch('/api/agents/chat', { method: 'POST', body: JSON.stringify({ message, session_id }),
+    headers: { 'Content-Type': 'application/json', ...(t ? { Authorization: `Bearer ${t}` } : {}) } })
+  if (!r.ok) throw new ApiError(`HTTP ${r.status}`, r.status)
+  const reader = r.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  for (;;) {
+    const { done, value } = await reader.read()
+    buffer += decoder.decode(value, { stream: !done })
+    const blocks = buffer.split('\n\n')
+    buffer = blocks.pop()
+    for (const block of blocks) {
+      const event = JSON.parse(block.replace(/^data: /, ''))
+      if (event.type === 'answer') return event.data
+      if (event.type === 'error') throw new ApiError(event.detail, 500)
+      onEvent(event)
+    }
+    if (done) throw new ApiError('The connection closed before an answer arrived. Check history before repeating a change.', 0)
+  }
+}
+
 export const qstr = (f) => {
   const p = Object.entries(f).filter(([, v]) => v !== null && v !== undefined && v !== '')
   return p.length ? '?' + p.map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&') : ''
 }
 export const api = {
+  dqSummary: (f = {}) => req(`/api/dq/summary${qstr(f)}`),
+  dqOptions: () => req('/api/dq/options'),
+  dqRecords: (f) => req(`/api/dq/records${qstr(f)}`),
+  dqRecord: (table, id) => req(`/api/dq/record${qstr({ table, id })}`),
+  dqAttributes: (f) => req(`/api/dq/attributes${qstr(f)}`),
+  dqGap: () => req('/api/dq/gap'),
+  dqUpload: (file) => req('/api/dq/model', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file }),
+  topology: (source, target, relation) => req(`/api/analysis/topology${qstr({ source, target, relation })}`),
   health: () => req('/api/health'),
   dashboard: (f = {}) => req(`/api/dashboard${qstr(f)}`),
   filters: (f = {}) => req(`/api/filters${qstr(f)}`),
@@ -56,6 +88,10 @@ export const api = {
   search: (q) => req(`/api/search?q=${encodeURIComponent(q)}`),
   pole: (q) => req(`/api/pole?q=${encodeURIComponent(q)}`),
   chat: (message, session_id) => post('/api/chat', { message, session_id }),
+  chatStream,
+  agents: () => req('/api/agents'),
+  agentStats: () => req('/api/agents/stats'),
+  agentRuns: () => req('/api/agents/runs'),
   // auth
   login: (username, password) => post('/api/auth/login', { username, password }),
   me: () => req('/api/auth/me'),

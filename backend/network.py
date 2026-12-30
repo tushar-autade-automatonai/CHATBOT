@@ -28,6 +28,12 @@ KIND = """(CASE
     ELSE 'UNSPECIFIED' END)""".replace("%%", "%")
 
 ACTIVE_CONN = '(c."isDelete" IS NOT TRUE)'
+# Orphan pole = no incoming and no outgoing connection record on the pole itself (virtual poles included).
+POLE_CONNECTED = f"""EXISTS (SELECT 1 FROM asset_connections c WHERE {ACTIVE_CONN}
+    AND p.asset_id IN (c.from_asset_id, c.to_asset_id))"""
+POLE_CONNECTION_COUNT = f"""(SELECT count(*) FROM asset_connections c WHERE {ACTIVE_CONN}
+    AND p.asset_id IN (c.from_asset_id, c.to_asset_id))"""
+
 _cache = TTLCache(maxsize=256, ttl=60)
 
 
@@ -80,6 +86,32 @@ _GENERIC = {"pole", "poles", "line", "lines", "cable", "cables", "connection", "
             "height", "map", "count", "total", "average", "list", "show", "power", "supply", "main", "new", "old"}
 
 
+def _english():
+    """Ordinary English words (system word list when present): a one-word asset name that is such a word ("MORE", "FOREST",
+    "Office") only counts when written next to the kind noun ("dtc MORE", "Forest dtc"), so "more than 5 feeders" is not a DTC."""
+    if "w" not in _ENG:
+        words = set()
+        for f in ("/usr/share/dict/words", "/usr/share/dict/american-english"):
+            try:
+                with open(f, encoding="utf-8", errors="ignore") as fh:
+                    words |= {w.strip().lower() for w in fh if w.strip().isalpha() and w.strip().islower()}
+                break
+            except OSError:
+                pass
+        _ENG["w"] = words | {"more", "less", "than", "forest", "office", "parking", "missing", "type", "main", "new", "old", "top", "best",
+                             "all", "total", "count", "near", "far", "open", "close", "light", "street", "road", "tree", "trees", "water"}
+    return _ENG["w"]
+
+
+_ENG = {}
+_KIND_NOUN = r"(?:dtcs?|transformers?|dt|feeders?|sub[- ]?stations?|s/s|named|called)"
+
+
+def _word_name_ok(tok: str, q: str) -> bool:
+    t = re.escape(tok)
+    return bool(re.search(rf"\b{_KIND_NOUN}\s+(?:no\.?\s+)?(?:\d+\s*kv\s+)?{t}\b|\b{t}(?:[- ]?\d+)?\s+{_KIND_NOUN}\b|[\"'`]{t}", q))
+
+
 def resolve(kind: str, text: str, limit: int = 5):
     """Fuzzy-match a name/code mentioned by the user. Returns [{id,name,code,score}], best first."""
     q = (text or "").lower()
@@ -100,7 +132,7 @@ def resolve(kind: str, text: str, limit: int = 5):
                 if t in qt:
                     tok.append(1.0)
                 elif len(t) > 3:
-                    best = max((difflib.SequenceMatcher(None, t, w).ratio() for w in qt if len(w) > 3), default=0)
+                    best = max((difflib.SequenceMatcher(None, t, w).ratio() for w in qt if len(w) > 3 and w not in _english()), default=0)
                     tok.append(best if best >= 0.82 else 0.0)
                 else:
                     tok.append(0.0)
@@ -112,6 +144,8 @@ def resolve(kind: str, text: str, limit: int = 5):
             score = 0.55                    # partial name: "SBH feeder" -> "11 kV SBH Colony" (ranked below fuller matches)
         if len(nt) >= 2 and len("".join(nt)) >= 6 and "".join(nt) in qsquash:
             score = max(score, 0.75)        # "polefactory" == "POLE FACTORY": same words typed without spaces (fallback only)
+        if score >= 0.5 and len(nt) == 1 and nt[0] in _english() and not _word_name_ok(nt[0], q) and not (code and code in qnums):
+            continue                        # "more than 5 feeders" must not pick DTC "MORE"
         if score >= 0.5:
             out.append({**r, "score": round(score, 3)})
     out.sort(key=lambda r: (-r["score"], len(r["name"] or "")))
@@ -168,8 +202,7 @@ def substation_summary(sid: int):
                count(*) FILTER (WHERE s.dtc_id IS NOT NULL) AS on_dtc,
                count(*) FILTER (WHERE s.dtc_id IS NULL AND s.feeder_id IS NOT NULL) AS feeder_only,
                count(*) FILTER (WHERE s.dtc_id IS NULL AND s.feeder_id IS NULL) AS unlinked,
-               count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM asset_connections c WHERE {ACTIVE_CONN}
-                                  AND (c.from_asset_id = p.asset_id OR c.to_asset_id = p.asset_id))) AS orphan
+               count(*) FILTER (WHERE NOT {POLE_CONNECTED}) AS orphan
         FROM sites s JOIN pole_asset p ON p.site_id = s.id AND p.asset_id NOT IN (SELECT id FROM assets WHERE "isDelete" IS TRUE)
         WHERE s.substation_id = :id AND s."isDelete" IS NOT TRUE GROUP BY 1""", {"id": sid})
     poles = _counts(pole_rows)
@@ -233,7 +266,7 @@ def substation_tree(sid: int):
     orphan_by_dtc = {r["k"]: r["n"] for r in db.records(f"""
         SELECT s.dtc_id AS k, count(*) AS n FROM sites s JOIN pole_asset p ON p.site_id = s.id AND p.asset_id NOT IN (SELECT id FROM assets WHERE "isDelete" IS TRUE)
         WHERE s.dtc_id = ANY(:ids) AND s."isDelete" IS NOT TRUE
-          AND NOT EXISTS (SELECT 1 FROM asset_connections c WHERE {ACTIVE_CONN} AND (c.from_asset_id = p.asset_id OR c.to_asset_id = p.asset_id))
+          AND NOT {POLE_CONNECTED}
         GROUP BY 1""", {"ids": dtc_ids or [0]})}
     assets = dt_assets_for(dtc_ids)
 
@@ -324,7 +357,7 @@ def dtc_detail(dtc_id: int, page: int = 1, page_size: int = 100, kind: str | Non
     poles = db.records(f"""
         SELECT p.id AS pole_id, p.asset_id, p.nin, p.painted_pole_number AS pole_no, {KIND} AS kind, p.pole_type, p.pole_condition,
                p.voltage_level, a.latitude, a.longitude,
-               (SELECT count(*) FROM asset_connections c WHERE {ACTIVE_CONN} AND (c.from_asset_id = p.asset_id OR c.to_asset_id = p.asset_id)) AS active_connections
+               {POLE_CONNECTION_COUNT} AS active_connections
         FROM sites s JOIN pole_asset p ON p.site_id = s.id AND p.asset_id NOT IN (SELECT id FROM assets WHERE "isDelete" IS TRUE) JOIN assets a ON a.id = p.asset_id
         WHERE s.dtc_id = :id AND s."isDelete" IS NOT TRUE {kind_sql}
         ORDER BY p.nin LIMIT :lim OFFSET :off""", params)
@@ -360,7 +393,7 @@ def feeder_direct_poles(fid: int, page: int = 1, page_size: int = 100):
     poles = db.records(f"""
         SELECT p.id AS pole_id, p.asset_id, p.nin, p.painted_pole_number AS pole_no, {KIND} AS kind, p.pole_type, p.pole_condition, p.voltage_level,
                a.latitude, a.longitude,
-               (SELECT count(*) FROM asset_connections c WHERE {ACTIVE_CONN} AND (c.from_asset_id = p.asset_id OR c.to_asset_id = p.asset_id)) AS active_connections
+               {POLE_CONNECTION_COUNT} AS active_connections
         FROM sites s JOIN pole_asset p ON p.site_id = s.id AND p.asset_id NOT IN (SELECT id FROM assets WHERE "isDelete" IS TRUE) JOIN assets a ON a.id = p.asset_id
         WHERE s.feeder_id = :id AND s.dtc_id IS NULL AND s."isDelete" IS NOT TRUE
         ORDER BY p.nin LIMIT :lim OFFSET :off""", {"id": fid, "lim": page_size, "off": (page - 1) * page_size})
@@ -418,7 +451,7 @@ def substation_issues(sid: int, limit: int = 50):
         SELECT p.nin, p.painted_pole_number AS pole_no, {KIND} AS kind, s.dtc_id, s.feeder_id
         FROM sites s JOIN pole_asset p ON p.site_id = s.id AND p.asset_id NOT IN (SELECT id FROM assets WHERE "isDelete" IS TRUE)
         WHERE s.substation_id = :id AND s."isDelete" IS NOT TRUE
-          AND NOT EXISTS (SELECT 1 FROM asset_connections c WHERE {ACTIVE_CONN} AND (c.from_asset_id = p.asset_id OR c.to_asset_id = p.asset_id))
+          AND NOT {POLE_CONNECTED}
         ORDER BY p.nin LIMIT :lim""", {"id": sid, "lim": limit})
     unlinked = db.records(f"""
         SELECT p.nin, p.painted_pole_number AS pole_no, {KIND} AS kind FROM sites s JOIN pole_asset p ON p.site_id = s.id AND p.asset_id NOT IN (SELECT id FROM assets WHERE "isDelete" IS TRUE)
@@ -457,11 +490,11 @@ def dashboard():
                (SELECT count(*) FROM asset_connections c WHERE {ACTIVE_CONN}) AS connections,
                (SELECT count(*) FROM asset_connections c WHERE c."isDelete" IS TRUE) AS deleted_connections""")[0]
     poles = _counts(db.records(f"""SELECT {KIND} AS kind, count(*) AS n FROM pole_asset p JOIN sites s ON s.id = p.site_id
-                                   WHERE s."isDelete" IS NOT TRUE GROUP BY 1"""))
+                                   WHERE s."isDelete" IS NOT TRUE AND p.asset_id NOT IN (SELECT id FROM assets WHERE "isDelete" IS TRUE) GROUP BY 1"""))
     conn = db.records(f"""
         SELECT count(*) FILTER (WHERE x.has_conn) AS connected, count(*) FILTER (WHERE NOT x.has_conn) AS disconnected FROM (
-          SELECT EXISTS (SELECT 1 FROM asset_connections c WHERE {ACTIVE_CONN} AND (c.from_asset_id = p.asset_id OR c.to_asset_id = p.asset_id)) AS has_conn
-          FROM pole_asset p JOIN sites s ON s.id = p.site_id WHERE s."isDelete" IS NOT TRUE) x""")[0]
+          SELECT {POLE_CONNECTED} AS has_conn
+          FROM pole_asset p JOIN sites s ON s.id = p.site_id WHERE s."isDelete" IS NOT TRUE AND p.asset_id NOT IN (SELECT id FROM assets WHERE "isDelete" IS TRUE)) x""")[0]
     by_sub = db.records(f"""
         SELECT ss.id, ss.name, ss.code,
                (SELECT count(*) FROM feeders f WHERE f.sub_station_id = ss.id AND f.is_delete = 0) AS feeders,

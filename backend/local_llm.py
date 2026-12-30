@@ -36,6 +36,7 @@ Key facts (follow exactly):
 - "how many" / "count" questions return count(*), not a list. Add LIMIT 200 to queries that list rows.
 - Use only the columns listed below. When "Known entities" give an id, filter on that id.
 
+- Never substitute one pole condition for another. Bend and bent refer to pole_condition = 'Bend'. Rusted is a different condition.
 Examples:
 Q: how many HT poles are there in total
 SQL: SELECT count(*) AS ht_poles FROM pole_asset p JOIN sites s ON s.id = p.site_id JOIN assets a ON a.id = p.asset_id WHERE p.pole_category = 'HT Pole' AND s."isDelete" IS NOT TRUE AND a."isDelete" IS NOT TRUE

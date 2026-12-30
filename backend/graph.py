@@ -46,11 +46,16 @@ def _load():
     kind = net.KIND
     nodes = {}
     for r in db.records(f"""
-            SELECT a.id, a.asset_type_code AS type, a.nin, a.latitude::float8 AS lat, a.longitude::float8 AS lon, a.site_id, a.is_dummy,
+            SELECT a.id, a.asset_type_code AS type, a.nin, a.latitude::float8 AS lat, a.longitude::float8 AS lon, a.site_id, a.is_dummy, a.parent_asset_id,
+                   COALESCE(bb.voltage_kv, lf.voltage_kv, inc.voltage_kv, cb.rated_voltage_kv::text) AS kv,
                    p.id AS pole_id, CASE WHEN p.id IS NULL THEN NULL ELSE {kind} END AS kind, p.pole_number AS pole_no,
                    s.substation_id, s.dtc_id, COALESCE(CASE WHEN m.is_delete = 0 THEN m.feeder_id END, s.feeder_id) AS feeder_id,
                    (s."isDelete" IS TRUE) AS site_deleted
             FROM assets a LEFT JOIN pole_asset p ON p.asset_id = a.id LEFT JOIN sites s ON s.id = a.site_id
+            LEFT JOIN busbar bb ON bb.asset_id = a.id
+            LEFT JOIN line_feeder lf ON lf.asset_id = a.id
+            LEFT JOIN incoming_feeder inc ON inc.asset_id = a.id
+            LEFT JOIN cable cb ON cb.asset_id = a.id
             LEFT JOIN distribution_transformer_master m ON m.id = s.dtc_id
             WHERE a."isDelete" IS NOT TRUE""", limit=200000):
         if r["lat"] in (0, None) or r["lon"] in (0, None):
@@ -251,7 +256,7 @@ def analyze(kind: str, sid: int, top: int = 200):
         if len(comp) == 1:
             a = comp[0]
             if g.nodes[a]["pole_id"] is not None or g.nodes[a]["dtc_master"]:      # substation records never carry connections
-                isolated.append(brief(g, a, reason="no live connection record"))
+                isolated.append(brief(g, a, reason="no connections within the selected network"))
                 if g.nodes[a]["pole_id"] is not None:
                     no_outgoing.append(brief(g, a, incoming=0))
             continue
@@ -323,7 +328,7 @@ def analyze(kind: str, sid: int, top: int = 200):
         "components": components[:top], "isolated": isolated[:top * 5], "endpoints": endpoints[:top * 5], "junctions": junctions[:top * 2],
         "cut_points": cut_points[:top], "bridges": bridges[:top], "duplicates": dups[:top], "no_incoming": no_incoming[:top * 2], "no_outgoing": no_outgoing[:top * 25],
         "reversed": reversed_edges[:top], "cross_feeder": cross[:top], "network_breaks": sections[:top],
-        "notes": ["Connectivity comes only from live asset_connections records; nothing is inferred from distance.",
+        "notes": ["Connectivity comes only from non-deleted asset_connections records; nothing is inferred from distance.",
                   "Source = incoming feeder / busbar / power transformer / switchgear / circuit breaker recorded in the same connected section"
                   + (" (the transformer for a DTC)." if kind == "dtc" else "."),
                   "A section with no recorded source is analysed from its best-connected HT asset; its cut-point counts mean "

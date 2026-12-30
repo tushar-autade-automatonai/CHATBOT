@@ -81,7 +81,7 @@ def dashboard(f: dict | None, top: int = 12):
                                        WHERE {pw} GROUP BY 1""", pp))
     conn = db.records(f"""
         SELECT count(*) FILTER (WHERE x.has_conn) AS connected, count(*) FILTER (WHERE NOT x.has_conn) AS disconnected FROM (
-          SELECT EXISTS (SELECT 1 FROM asset_connections c WHERE {net.ACTIVE_CONN} AND (c.from_asset_id = p.asset_id OR c.to_asset_id = p.asset_id)) AS has_conn
+          SELECT {net.POLE_CONNECTED} AS has_conn
           FROM sites s JOIN pole_asset p ON p.site_id = s.id AND {_LIVE_POLE} WHERE {pw}) x""", pp)[0]
     by_sub = db.records(f"""
         SELECT ss.id, ss.name, ss.code,
@@ -129,7 +129,7 @@ def _datasets(f, include_poles):
     t = d["totals"]
     summary = [("Substations", t["substations"]), ("Feeders", t["feeders"]), ("DTCs", t["dtcs"]), ("Poles (total)", t["poles"]),
                ("HT poles", t["ht_poles"]), ("LT poles", t["lt_poles"]), ("HT and LT poles", t["ht_lt_poles"]),
-               ("Poles with a live connection record", d["poles_connected"]), ("Poles without a connection record", d["poles_disconnected"])]
+               ("Poles with a connection record", d["poles_connected"]), ("Poles without a connection record", d["poles_disconnected"])]
     sets = [("Summary", ["Metric", "Value"], summary),
             ("Substations", ["Substation", "Code", "Feeders", "DTCs", "Poles"], [(r["name"], r["code"], r["feeders"], r["dtcs"], r["poles"]) for r in d["by_substation"]]),
             ("Feeders", ["Feeder", "Code", "Substation", "DTCs", "Poles"], [(r["name"], r["code"], r["substation"], r["dtcs"], r["poles"]) for r in d["by_feeder"]]),

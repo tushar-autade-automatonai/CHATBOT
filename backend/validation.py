@@ -4,7 +4,7 @@ Every check is a fixed, parameterised read-only query. Columns are looked up in 
 columns do not exist is reported as skipped (never guessed). Results carry real asset ids/NINs and coordinates."""
 from cachetools import TTLCache, cached
 
-from . import config, db, graph, network as net
+from . import config, db, graph, topology, network as net
 
 LIVE = 'a."isDelete" IS NOT TRUE'
 OWNER_FEEDER = "COALESCE(CASE WHEN m.is_delete = 0 THEN m.feeder_id END, s.feeder_id)"
@@ -84,14 +84,14 @@ POLE_CHECKS = [
      "p.pole_height IS NOT NULL AND (p.pole_height < 3 OR p.pole_height > 40)", "p.pole_height::text || ' m'"),
     ("invalid_health_index", "Asset health index outside 0–100", 1, 1, [("pole_asset", "asset_health_index")],
      "p.asset_health_index IS NOT NULL AND (p.asset_health_index < 0 OR p.asset_health_index > 100)", "p.asset_health_index::text"),
-    ("missing_connection", "No electrical connection to a live asset", 3, 3, [("asset_connections", "from_asset_id", "to_asset_id")],
+    ("missing_connection", "No connection to a non-deleted asset on a valid site", 3, 3, [("asset_connections", "from_asset_id", "to_asset_id")],
      """NOT EXISTS (SELECT 1 FROM asset_connections c
                     JOIN assets o ON o.id = CASE WHEN c.from_asset_id = a.id THEN c.to_asset_id ELSE c.from_asset_id END AND o."isDelete" IS NOT TRUE
                     LEFT JOIN sites os ON os.id = o.site_id
                     WHERE c."isDelete" IS NOT TRUE AND (c.from_asset_id = a.id OR c.to_asset_id = a.id)
                       AND NOT (os."isDelete" IS TRUE AND EXISTS (SELECT 1 FROM pole_asset op WHERE op.asset_id = o.id)))""",
      """CASE WHEN EXISTS (SELECT 1 FROM asset_connections c WHERE c."isDelete" IS NOT TRUE AND (c.from_asset_id = a.id OR c.to_asset_id = a.id))
-             THEN 'only connected to deleted assets' ELSE 'no connection record' END"""),
+             THEN 'only connected to deleted assets or poles at deleted sites' ELSE 'no connection record' END"""),
 ]
 KEY_ATTRS = ["pole_type", "pole_height", "pole_category", "voltage_level", "pole_condition", "pole_structure", "pole_support",
              "earth", "number_of_stays", "cross_arm_type", "insulator_type", "installation_date"]
@@ -130,7 +130,14 @@ def _graph_checks(kind, sid, sample):
     poles_in_dups = {x for a, b, _ in dups for x in (a, b) if g.nodes[x]["pole_id"] is not None}
     cross = graph.cross_feeder(g, S)
     multi = [c for c in cross if c["multiple"]]
-    return [
+    rules = {key: dict(key=key, label=label, severity=3, weight=0, count=0, assets=[])
+             for key, label in topology.LABELS.items()}
+    for key, aid, detail in topology.violations(g, S):
+        check = rules[key]
+        check["count"] += 1
+        if len(check["assets"]) < sample:
+            check["assets"].append(graph.brief(g, aid, detail=detail))
+    return list(rules.values()) + [
         {"key": "duplicate_connection", "label": "Duplicate connection records (same pair recorded more than once)", "severity": 2, "weight": 2,
          "count": len(poles_in_dups), "pairs": len(dups),
          "assets": [{**graph.brief(g, a), "detail": f"{len(ids)} records with {graph.label(g, b)}: ids {', '.join(map(str, ids))}"} for a, b, ids in dups[:sample]]},

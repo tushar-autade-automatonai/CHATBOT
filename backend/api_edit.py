@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-from . import auth, db, edits, gis_analysis, graph, network as net, validation, writedb
+from . import auth, db, edits, gis_analysis, graph, network as net, topology, validation, writedb
 
 router = APIRouter()
 SCOPE = "^(all|substation|feeder|dtc)$"
@@ -95,6 +95,13 @@ def asset_fields(table: str):
 
 
 # ------------------------------------------------------------------------------------------------ edits
+@router.get("/api/analysis/topology")
+def check_topology(source: int, target: int, relation: str = Query("connection", pattern="^(connection|parent)$")):
+    """Read-only preflight. For parent relations the source is the proposed parent."""
+    error = topology.check_pair(graph.get(fresh=True), source, target, relation)
+    return {"blocked": bool(error), "reason": error}
+
+
 class PreviewIn(BaseModel):
     op: str = Field(pattern="^(move_asset|set_attribute|bulk_set_attribute|map_dtc_feeder|map_pole|remove_connection)$")
     asset_id: int | None = None

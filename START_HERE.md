@@ -1,3 +1,5 @@
+> **Current app:** run `./run.sh` and open http://127.0.0.1:8000 (see [QUICKSTART.md](QUICKSTART.md)). Port 5000 / `index.html` below is the older chat-only page.
+
 # 🎯 START HERE - MSEDCL Chatbot Setup
 
 Welcome! Your complete MSEDCL Chatbot system has been built and is ready to deploy.

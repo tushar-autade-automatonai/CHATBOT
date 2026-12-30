@@ -74,12 +74,12 @@ export default function Dashboard({ onOpen, onMap }) {
         <Card ico="💡" num={t.lt_poles} label="LT poles" hint={`${fmt(t.unspecified_poles)} unspecified type`} tone="green" />
       </div>
       <div className="panel">
-        <div className="panel-head"><h3>Connected vs disconnected poles</h3><span className="muted">{pct}% connected{t.connections !== undefined ? ` · ${fmt(t.connections)} live connections · ${fmt(t.deleted_connections)} deleted` : ''}</span></div>
+        <div className="panel-head"><h3>Connected vs disconnected poles</h3><span className="muted">{pct}% connected{t.connections !== undefined ? ` · ${fmt(t.connections)} connections · ${fmt(t.deleted_connections)} deleted` : ''}</span></div>
         <div className="split">
           <div className="split-a" style={{ width: `${pct}%` }}>{fmt(d.poles_connected)} connected</div>
           <div className="split-b" style={{ width: `${100 - pct}%` }}>{fmt(d.poles_disconnected)} orphan</div>
         </div>
-        <p className="muted pad">Orphan = pole with no live asset connection. Poles at deleted sites are excluded ({fmt(t.poles)} active poles).</p>
+        <p className="muted pad">Orphan = pole with zero incoming and zero outgoing connections. Poles at deleted sites are excluded ({fmt(t.poles)} active poles).</p>
       </div>
       <div className="grid2">
         <Bars title="Poles by substation" rows={d.by_substation} label="name" value="poles" sub={(r) => `${r.feeders} feeders · ${r.dtcs} DTCs`} onClick={(r) => onOpen(r.id, r.name)} action={(r) => onMap({ substation_id: r.id, name: r.name })} />

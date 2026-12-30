@@ -204,6 +204,16 @@ def haversine_m(lat1, lon1, lat2, lon2):
     return 2 * r * math.asin(math.sqrt(a))
 
 
+def destination(lat, lon, metres, bearing):
+    """Great-circle destination using the same Earth radius as haversine_m."""
+    phi, theta = math.radians(lat), math.radians(bearing)
+    arc = metres / 6371008.8
+    end = math.asin(math.sin(phi) * math.cos(arc) + math.cos(phi) * math.sin(arc) * math.cos(theta))
+    delta = math.atan2(math.sin(theta) * math.sin(arc) * math.cos(phi),
+                       math.cos(arc) - math.sin(phi) * math.sin(end))
+    return math.degrees(end), (lon + math.degrees(delta) + 180) % 360 - 180
+
+
 def in_bbox(lat, lon):
     mnlon, mnlat, mxlon, mxlat = config.GPS_BBOX
     return mnlat <= lat <= mxlat and mnlon <= lon <= mxlon
@@ -317,6 +327,13 @@ def _store(plan: dict) -> dict:
     return public(plan)
 
 
+def pending_count() -> int:
+    """Previewed changes still waiting for a yes."""
+    now = time.time()
+    with _lock:
+        return sum(1 for v in _pending.values() if v["expires"] >= now)
+
+
 def get_pending(pid: str):
     with _lock:
         p = _pending.get(pid or "")
@@ -413,7 +430,7 @@ def plan_move(asset_id: int, lat, lon, request_text="", source="api", user=None)
                    asset_id=a["id"], nin=a["nin"], label=label)]
     # pole_asset keeps a copy of the coordinates (location_code_x = latitude, location_code_y = longitude): keep it in step
     for p in db.records("SELECT id, location_code_x::float8 AS x, location_code_y::float8 AS y FROM pole_asset WHERE asset_id = :a", {"a": a["id"]}):
-        if a["lat"] is not None and p["x"] is not None and abs(p["x"] - a["lat"]) < 1e-9 and abs(p["y"] - a["lon"]) < 1e-9:
+        if None not in (a["lat"], a["lon"], p["x"], p["y"]) and abs(p["x"] - a["lat"]) < 1e-9 and abs(p["y"] - a["lon"]) < 1e-9:
             items.append(_item("pole_asset", p["id"], {"location_code_x": normalize("pole_asset", "location_code_x", lat_s),
                                                         "location_code_y": normalize("pole_asset", "location_code_y", lon_s)},
                                asset_id=a["id"], nin=a["nin"], label=label + " (pole record copy of the coordinates)"))
@@ -426,7 +443,7 @@ def plan_move(asset_id: int, lat, lon, request_text="", source="api", user=None)
                           FROM sites s WHERE s.id = :s""", {"s": a["site_id"], "la": lat_s, "lo": lon_s})
         if s:
             s = s[0]
-            same = a["lat"] is not None and s["lat"] is not None and abs(s["lat"] - a["lat"]) < 1e-9 and abs(s["lon"] - a["lon"]) < 1e-9
+            same = None not in (a["lat"], a["lon"], s["lat"], s["lon"]) and abs(s["lat"] - a["lat"]) < 1e-9 and abs(s["lon"] - a["lon"]) < 1e-9
             if s["n"] == 1 and same and not s["taken"]:
                 items.append(_item("sites", s["id"], {"latitude": lat_s, "longitude": lon_s, "geom": f"SRID=4326;POINT({lon_s} {lat_s})"},
                                    asset_id=a["id"], nin=a["nin"], label=label + " (its site)"))
@@ -434,7 +451,7 @@ def plan_move(asset_id: int, lat, lon, request_text="", source="api", user=None)
                 warnings.append(f"The asset shares site #{s['id']} with {s['n'] - 1} other asset(s); the site location is left unchanged.")
             elif s["taken"]:
                 warnings.append("Another site already exists at exactly these coordinates; only the asset is moved, not its site record.")
-    map_info = {"asset_id": a["id"], "before": [a["lat"], a["lon"]] if a["lat"] is not None else None, "after": [lat, lon],
+    map_info = {"asset_id": a["id"], "before": [a["lat"], a["lon"]] if None not in (a["lat"], a["lon"]) else None, "after": [lat, lon],
                 "distance_m": round(dist, 1) if dist is not None else None}
     move = f"{dist:,.1f} m" if dist is not None else "from no recorded position"
     return _finish("move_asset", f"Move {label} to ({lat_s}, {lon_s}) — {move}", items, warnings, request_text, source, needs, map_info=map_info, user=user)
@@ -662,6 +679,40 @@ def _write(conn, table, pk, values: dict, who: str):
     return _lock_and_read(conn, table, pk, list(values))
 
 
+def _check_wiring(conn, changes):
+    """Check changed pole classifications and restored edges in the writing transaction."""
+    poles, restored = [], []
+    for table, pk, values in changes:
+        if table == "pole_asset" and {"pole_category", "voltage_level"} & values.keys():
+            poles.append(pk)
+        if table == "asset_connections" and "isDelete" in values and str(values["isDelete"]).lower() not in _TRUE:
+            restored.append(pk)
+    if not poles and not restored:
+        return
+    from . import graph, topology
+    # The editor can read pole categories. Equipment voltages are read-only in the network graph.
+    rows = writedb.records(f"""
+        WITH endpoints AS (
+          SELECT a.id, a.asset_type_code AS type, p.id AS pole_id, {net.KIND} AS kind
+          FROM assets a LEFT JOIN pole_asset p ON p.asset_id = a.id
+          WHERE a."isDelete" IS NOT TRUE
+        )
+        SELECT c.id, f.id AS src, t.id AS dst, f.type AS src_type, t.type AS dst_type,
+               f.kind AS src_kind, t.kind AS dst_kind
+        FROM asset_connections c JOIN endpoints f ON f.id=c.from_asset_id JOIN endpoints t ON t.id=c.to_asset_id
+        WHERE c."isDelete" IS NOT TRUE AND
+              (c.id = ANY(:restored) OR f.pole_id = ANY(:poles) OR t.pole_id = ANY(:poles))""",
+        {"poles": poles, "restored": restored}, conn=conn)
+    equipment = graph.get(fresh=True).nodes if restored else {}
+    for row in rows:
+        def endpoint(side):
+            return dict(type=row[side + "_type"], kind=row[side + "_kind"],
+                        kv=equipment.get(row[side], {}).get("kv"))
+        issue = topology.connection(endpoint("src"), endpoint("dst"))
+        if issue:
+            raise HTTPException(409, f"Connection #{row['id']}: {topology.LABELS[issue]}. Nothing was saved.")
+
+
 def _diff(table, cur: dict, expected: dict):
     return {c: {"expected": expected[c], "found": cur[c]} for c in expected if not _same(table, c, cur[c], expected[c])}
 
@@ -727,6 +778,7 @@ def confirm(pid: str, user: dict):
                                          VALUES (:t, :seq, :tb, :pk, :aid, :nin, :lb, CAST(:o AS jsonb), CAST(:n AS jsonb), CAST(:rb AS jsonb))""",
                                 {"t": txn_id, "seq": seq, "tb": it["table"], "pk": it["pk"], "aid": it.get("asset_id"), "nin": it.get("nin"),
                                  "lb": it.get("label"), "o": json.dumps(it["old"]), "n": json.dumps(after), "rb": json.dumps(before, default=str)})
+            _check_wiring(conn, ((it["table"], it["pk"], it["new"]) for it in plan["items"]))
             writedb.execute(conn, "INSERT INTO gis_audit.txn_event (txn_id, event, actor, actor_role) VALUES (:t, 'apply', :a, :r)",
                             {"t": txn_id, "a": user["username"], "r": user["role"]})
     except HTTPException:
@@ -775,6 +827,19 @@ def _resolve_txn_ref(ref: str, user: dict, want_state: str):
     raise HTTPException(404, f"No change with id {ref}.")
 
 
+def _restored_map(item, direction):
+    # The audit delta omits the unchanged coordinate of a single-axis move.
+    def point(delta):
+        row = {**item["row_before"], **delta}
+        if row.get("latitude") is None or row.get("longitude") is None:
+            return None
+        return [float(row["latitude"]), float(row["longitude"])]
+    before, after = point(item["old_values"]), point(item["new_values"])
+    if direction == "undo":
+        before, after = after, before
+    return {"asset_id": item["asset_id"], "before": before, "after": after}
+
+
 def _flip(txn_ref, user, force, direction):
     auth.require(user, "editor")
     want = "applied" if direction == "undo" else "undone"
@@ -805,6 +870,8 @@ def _flip(txn_ref, user, force, direction):
             for it in reversed(items) if direction == "undo" else items:
                 target = it["old_values"] if direction == "undo" else it["new_values"]
                 _write(conn, it["table_name"], it["row_pk"], target, who)
+            if direction == "redo":          # undo only returns to a state that already existed, so it is never blocked
+                _check_wiring(conn, ((it["table_name"], it["row_pk"], it["new_values"]) for it in items))
             writedb.execute(conn, "UPDATE gis_audit.change_txn SET state = :s, last_event_at = now() WHERE txn_id = :t",
                             {"s": "undone" if direction == "undo" else "applied", "t": str(txn_id)})
             writedb.execute(conn, """INSERT INTO gis_audit.txn_event (txn_id, event, actor, actor_role, forced, note)
@@ -818,14 +885,11 @@ def _flip(txn_ref, user, force, direction):
         raise HTTPException(500, f"The {direction} was rolled back; nothing changed ({str(getattr(e, 'orig', e)).splitlines()[0][:300]}).")
     _invalidate()
     log.info("change %s %s by %s", txn_id, direction, user["username"])
-    moved = [it for it in items if it["table_name"] == "assets" and "latitude" in it["old_values"]]
     m = None
-    if moved:
-        it = moved[0]
-        src = it["new_values"] if direction == "undo" else it["old_values"]
-        dst = it["old_values"] if direction == "undo" else it["new_values"]
-        f = lambda v: float(v) if v not in (None, "") else None
-        m = {"asset_id": it["asset_id"], "before": [f(src["latitude"]), f(src["longitude"])], "after": [f(dst["latitude"]), f(dst["longitude"])]}
+    for it in items:
+        if it["table_name"] == "assets" and {"latitude", "longitude"} & it["old_values"].keys():
+            m = _restored_map(it, direction)
+            break
     return {"txn_id": str(txn_id), "state": "undone" if direction == "undo" else "applied", "summary": t["summary"], "rows": len(items),
             "forced": bool(conflicts), "map": m}
 

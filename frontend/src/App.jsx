@@ -7,14 +7,20 @@ import GisMap from './GisMap.jsx'
 import HierarchyView from './HierarchyView.jsx'
 import Changes from './Changes.jsx'
 import Login from './Login.jsx'
+import Icon from './Icon.jsx'
+import DataQuality from './DataQuality.jsx'
+import AgentDashboard from './AgentDashboard.jsx'
+import './glass.css'
 
 const TABS = [
-  ['chat', '💬', 'Assistant'],
-  ['diagram', '🕸️', 'Network Diagram'],
-  ['map', '🗺️', 'GIS Map'],
-  ['hierarchy', '🌳', 'Hierarchy'],
-  ['dashboard', '📊', 'Dashboard'],
-  ['changes', '🕘', 'Changes & Undo'],
+  ['chat', 'Assistant'],
+  ['diagram', 'Network Diagram'],
+  ['map', 'GIS Map'],
+  ['hierarchy', 'Hierarchy'],
+  ['dashboard', 'Dashboard'],
+  ['quality', 'Data Quality'],
+  ['agents', 'Agents'],
+  ['changes', 'Changes & Undo'],
 ]
 
 class Boundary extends React.Component {
@@ -48,10 +54,10 @@ export default function App() {
   return (
     <div className="shell">
       <aside className="sidebar">
-        <div className="brand"><h1>MSEDCL <span>NETWORK</span></h1><p>Electrical network data assistant</p></div>
+        <div className="brand"><span className="brand-mark"><Icon name="bolt" size={23} /></span><div><h1>MSEDCL</h1><p>Network Assistant</p></div></div>
         <nav>
-          {TABS.map(([k, ico, label]) => (
-            <a key={k} className={tab === k ? 'active' : ''} onClick={() => setTab(k)}><span>{ico}</span>{label}</a>
+          {TABS.map(([k, label]) => (
+            <button key={k} aria-current={tab === k ? "page" : undefined} className={tab === k ? 'active' : ''} onClick={() => setTab(k)}><Icon name={k} />{label}</button>
           ))}
         </nav>
         <div className="side-foot">
@@ -62,7 +68,7 @@ export default function App() {
       </aside>
       <div className="main">
         <header className="topbar">
-          <div className="crumbs">MSEDCL / {TABS.find((t) => t[0] === tab)[2]}</div>
+          <div className="crumbs"><Icon name={tab} /> {TABS.find((t) => t[0] === tab)[1]}</div>
           <div className="row-gap"><Login /><span className={`pill ${ok ? 'live' : 'off'}`}><i />{ok ? 'LIVE' : 'OFFLINE'}</span></div>
         </header>
         <main className="content">
@@ -70,6 +76,8 @@ export default function App() {
           <div className={`fill pane ${tab !== 'diagram' ? 'off' : ''}`}><Boundary><NetworkDiagram request={diagram} active={tab === 'diagram'} /></Boundary></div>
           <div className={`fill pane ${tab !== 'map' ? 'off' : ''}`}><Boundary><GisMap request={mapReq} active={tab === 'map'} /></Boundary></div>
           <div className={`fill pane scroll ${tab !== 'hierarchy' ? 'off' : ''}`}><Boundary><HierarchyView request={hierReq} onMap={openMap} /></Boundary></div>
+          <div className={`fill pane scroll ${tab !== 'quality' ? 'off' : ''}`}><Boundary><DataQuality active={tab === 'quality'} /></Boundary></div>
+          <div className={`fill pane scroll ${tab !== 'agents' ? 'off' : ''}`}><Boundary><AgentDashboard active={tab === 'agents'} /></Boundary></div>
           <div className={`fill pane scroll ${tab !== 'changes' ? 'off' : ''}`}><Boundary><Changes active={tab === 'changes'} onMap={openMap} /></Boundary></div>
           <div className={`fill pane scroll ${tab !== 'dashboard' ? 'off' : ''}`}><Boundary><Dashboard onOpen={(id, name) => openDiagram({ substation_id: id, name })} onMap={openMap} /></Boundary></div>
         </main>

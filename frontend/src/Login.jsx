@@ -11,7 +11,10 @@ export default function Login() {
   useEffect(() => {
     const f = () => setUser(session.user())
     window.addEventListener('msedcl:auth', f)
-    if (session.token()) api.me().then((m) => { if (!m.authenticated) session.clear() }).catch(() => {})
+    api.me().then((m) => {
+      if (m.auth_disabled) session.save('', m)
+      else if (session.user() && (!m.authenticated || !session.token())) session.clear()
+    }).catch(() => {})
     return () => window.removeEventListener('msedcl:auth', f)
   }, [])
   async function submit(e) {
@@ -21,6 +24,7 @@ export default function Login() {
       session.save(r.token, r.user); setOpen(false); setP('')
     } catch (x) { setErr(x.message) }
   }
+  if (user?.auth_disabled) return null
   if (user) {
     return (
       <div className="login">

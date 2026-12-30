@@ -344,9 +344,9 @@ function Details({ sel, tree, trace, onTrace }) {
       </>)}
       {sel.type === 'p' && (<>
         <Row k="NIN" v={d.nin} /><Row k="Pole number" v={d.pole_no} /><Row k="Type (HT/LT)" v={d.kind} /><Row k="Pole type" v={d.pole_type} /><Row k="Condition" v={d.pole_condition} />
-        <Row k="Voltage" v={d.voltage_level} /><Row k="Live connections" v={d.active_connections} /><Row k="Status" v={d.status} />
+        <Row k="Voltage" v={d.voltage_level} /><Row k="Connections" v={d.active_connections} /><Row k="Status" v={d.status} />
         <Row k="Latitude" v={d.latitude} /><Row k="Longitude" v={d.longitude} />
-        {d.status === 'orphan' && <p className="badtxt">Orphan: no live connection to any asset.</p>}
+        {d.status === 'orphan' && <p className="badtxt">Orphan: zero incoming and zero outgoing connections.</p>}
         {d.status === 'disconnected' && <p className="warntxt">Has connections, but not wired to this DTC's transformer.</p>}
         {d.status === 'unverified' && <p className="muted">This DTC has no transformer asset, so connectivity to it cannot be verified.</p>}
       </>)}

@@ -210,3 +210,15 @@ td.old{color:#fca5a5;text-decoration:line-through;text-decoration-color:rgba(252
 .gis-layers{max-height:calc(100% - 20px);overflow:auto}.gl.dis{opacity:.45}
 .maplibregl-canvas{outline:none}.leaflet-gl-layer{z-index:1}
 .leaflet-gSel-pane canvas,.leaflet-gSel-pane svg{pointer-events:none!important}.leaflet-gHl-pane svg{pointer-events:none}.leaflet-gHl-pane svg path.leaflet-interactive{pointer-events:auto}
+
+/* Answer sources and follow-up prompts */
+.chat .chips{max-height:28%;overflow:auto;flex-shrink:0}
+.evidence{border-top:1px solid var(--border);margin-top:12px;padding-top:8px;font-size:12px;color:var(--muted)}
+.evidence summary{cursor:pointer;color:var(--blue);font-weight:600}
+.evidence ul{padding-left:18px;margin:6px 0;overflow-wrap:anywhere}
+.next-questions{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
+.chat .chip:disabled{cursor:wait;opacity:.65}
+.gis-map .gis-sel.wide{max-width:min(430px,calc(100% - 20px))}
+.gis-map.moving .gis-sel.wide{max-height:38%;bottom:8px}
+.gis-map.moving .ap-tabs,.gis-map.moving .ap-b h5,.gis-map.moving .ap-b .inp,.gis-map.moving .ap-b button:disabled{display:none}
+.gis-map.moving .ap-b{overflow:auto}

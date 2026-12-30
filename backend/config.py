@@ -20,6 +20,9 @@ RO_PASSWORD = os.getenv("RO_PASSWORD", "")
 STATEMENT_TIMEOUT_MS = int(os.getenv("STATEMENT_TIMEOUT_MS", "8000"))
 MAX_ROWS = int(os.getenv("MAX_ROWS", "500"))
 
+# ---- data quality: path of the Excel data model (default: data/data_model.xlsx, else the newest *data model*.xlsx here)
+DATA_MODEL_XLSX = os.getenv("DATA_MODEL_XLSX", "").strip()
+
 # ---- language model
 # LLM_PROVIDER=ollama   (default) local model through Ollama, no internet needed; used for questions the rule engine can't route
 # LLM_PROVIDER=anthropic           Claude API (cloud; needs ANTHROPIC_API_KEY and internet) - optional
@@ -42,6 +45,7 @@ EDIT_USER = os.getenv("EDIT_USER", "msedcl_editor")
 EDIT_PASSWORD = os.getenv("EDIT_PASSWORD", "")
 EDITING_ENABLED = bool(EDIT_PASSWORD) and not _flag("EDITING_DISABLED", "0")
 APP_SECRET = os.getenv("APP_SECRET", "")                    # signs login tokens; without it nobody can log in (read-only app)
+AUTH_DISABLED = _flag("AUTH_DISABLED", "0")                  # 1 = no sign-in: every caller can edit (local single-user use)
 TOKEN_HOURS = float(os.getenv("TOKEN_HOURS", "12"))
 PENDING_TTL_S = int(os.getenv("PENDING_TTL_S", "900"))      # a previewed change must be confirmed within 15 minutes
 BULK_LIMIT = {"editor": int(os.getenv("BULK_LIMIT_EDITOR", "200")), "admin": int(os.getenv("BULK_LIMIT_ADMIN", "5000"))}

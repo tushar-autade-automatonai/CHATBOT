@@ -119,6 +119,49 @@ Every section carries `basis` = `database` or `gis`.
 - `refresh`: data changed, reload views;
 - `user`.
 
+Each chat reply includes an `evidence` object. The client displays the agent and source alongside an expandable list of steps. Suggestions are optional follow-up questions. Send one only when the user selects it. For example, a request for `Calculate 100 kVA at PF 0.8` returns the following evidence.
+
+```json
+{
+  "agent": "Electrical calculator",
+  "source": "Values supplied in chat",
+  "steps": ["Checked units and input range", "kVA × PF = 100 × 0.8"],
+  "suggestions": ["Explain power factor", "What is kWh?"]
+}
+```
+
+The `specialist` mode covers local notes, help and calculations. The `report` mode uses fixed read-only queries. A `clarify` or `unavailable` reply requests more detail or reports an unavailable tool. The existing model and command modes remain available.
+
 ## Unchanged endpoints
 
 `/api/health` (now also reports `editing`), `/api/dashboard`, `/api/filters`, `/api/report`, `/api/map`, `/api/map/substations`, `/api/network/*`, `/api/hierarchy/*`, `/api/pole`, `/api/tiles/status`, `/tiles/basemap.pmtiles`, `/tiles/assets/{fonts|sprites}/…`, `/tiles/{layer}/{z}/{x}/{y}.png`.
+
+## Connection and child asset checks
+
+Open a map asset and select **Connections → Check a proposed link**. Enter the other asset ID and choose an outgoing connection or a child asset. The same read-only check is available at `GET /api/analysis/topology?source=123&target=456&relation=connection`. Use `relation=parent` when the source would contain the target. The response includes `blocked` and `reason`. This endpoint never creates records.
+
+The validation overlay reports these high-severity findings separately from the attribute quality score.
+
+| Key | Finding |
+|---|---|
+| `nested_dtc` | A DTC has a parent asset. |
+| `nested_pole` | A pole has a DTC as its parent asset. Assigning its site to a DTC is a separate operation. |
+| `ht_lt_poles` | A direct edge joins an HT-only pole and an LT-only pole in either direction. |
+| `dtc_ht` | A recorded edge goes from a DTC to an HT-only pole. An incoming HT supply to the DTC is allowed. |
+| `ht_lt_lines` | A direct edge links HT and LT busbars or lines in either direction. |
+
+The checks use recorded endpoint types and voltages. Missing voltages and mixed HT+LT poles do not establish a mismatch. The application checks affected connections when committing pole classification changes or restoring deleted links. Other database clients are outside these checks.
+
+## Tree geofence and missing images
+
+On the GIS map, select **Analysis overlay → Tree / vegetation encroachment → Draw geofence**. Click at least three corners, then **Finish**. Select a matching asset to inspect it. **GeoJSON** exports the boundary and matching asset IDs. The boundary stays in the browser while the overlay is open. Counts include mapped survey flags inside or on the boundary. The panel warns when filters, missing coordinates or result limits exclude poles.
+
+Ask **How many poles are not having images in Chetna feeder?** The report counts poles with no nonblank site image file and separately counts those also lacking condition photo and drone references. Poles sharing a site share its images. The query checks database references only.
+
+## Direct HT and LT pole connections in chat
+
+Ask **Which HT pole is directly connected to LT in SBH Colony feeder?** or **Show direct HT-to-LT connections across all substations**. For the reverse lookup, ask **Which LT poles are directly connected to HT in Pannalalnagar substation?**
+
+The first pole category determines which endpoint must belong to the requested scope. Direct means immediately previous or next in the pole sequence. The report matches `previous_pole_id` and `next_pole_id` to unique live `pole_number_id` values. If pole B lists pole A as previous, B is a next pole of A. A branch can have several next poles. Missing and ambiguous references cannot establish adjacency. Each pair appears once, with the position of the second pole. The count covers distinct poles of the requested category before the display limit. Shared HT+LT poles and paths through intermediate equipment are excluded.
+
+Ask **Show previous and next poles for pole asset 507** to inspect one pole. An unverified neighbour may reflect a route endpoint, an absent reference or an ambiguous identifier. The electrical wiring checks still use recorded asset connections.

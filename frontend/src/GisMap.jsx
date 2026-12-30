@@ -3,6 +3,7 @@ import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import { api, fmt, session } from './api.js'
 import { tileStatus, defaultBase, makeBase } from './basemap.js'
+import TreeFence from './TreeFence.jsx'
 import AssetPanel from './AssetPanel.jsx'
 import { ANALYSES, buildLayers, summaryOf } from './analysisLayers.js'
 
@@ -151,9 +152,15 @@ export default function GisMap({ request, active }) {
   const dataRef = useRef(null)
   const measureFrom = useRef(null)
   const dragMk = useRef(null)
-  const [selAsset, setSelAsset] = useState(null)       // asset id shown in the asset panel
+  const [selAsset, selectAsset] = useState(null)       // asset id shown in the asset panel
   const [dragging, setDragging] = useState(false)
   const [dragLL, setDragLL] = useState(null)
+  function setSelAsset(id) {
+    selectAsset(id)
+    setDragging(false)
+    setDragLL(null)
+    setCmp(old => old?.proposed && old.asset_id !== id ? null : old)
+  }
   const [cmp, setCmp] = useState(null)                 // {asset_id, before, after, distance_m, proposed}
   const [ana, setAna] = useState(null)                 // {type, kind, id, data, layers}
   const [anaOn, setAnaOn] = useState({})
@@ -263,7 +270,7 @@ export default function GisMap({ request, active }) {
     groups.current.hl?.clearLayers(); setNote(null)
     if (!request.compare?.after) setCmp(null)
     if (ana && (!request.analysis || ['trace', 'compare'].includes(request.analysis.type))) runAnalysis(null)
-    if (request.compare?.after) setCmp({ ...request.compare, proposed: false })
+    if (request.compare?.after) setCmp({ ...request.compare, proposed: !!request.proposed })
     if (request.analysis && request.analysis.type !== 'trace' && request.analysis.type !== 'compare') {
       const a = request.analysis
       const type = a.type === 'gis' ? (a.show || 'trees') : a.type
@@ -274,14 +281,14 @@ export default function GisMap({ request, active }) {
       api.asset(request.focus_asset_id).then((d) => {
         const s = d.site?.substation_id
         if (!s) { setSelAsset(request.focus_asset_id); return }
-        pending.current = { asset_id: request.focus_asset_id }
-        if (s === sid && data) applyFocus(pending.current); else setSid(s)
+        pending.current = { asset_id: request.focus_asset_id, move: request.move_pole }
+        if (s === sid && data) { applyFocus(pending.current); pending.current = null } else setSid(s)
       }).catch((e) => setErr(e.message))
       return
     }
     if (!request.substation_id) return
-    pending.current = { feeder_id: request.feeder_id, dtc_id: request.dtc_id, asset_id: request.focus_asset_id }
-    if (request.substation_id === sid && data) applyFocus(pending.current)
+    pending.current = { feeder_id: request.feeder_id, dtc_id: request.dtc_id, asset_id: request.focus_asset_id, move: request.move_pole }
+    if (request.substation_id === sid && data) { applyFocus(pending.current); pending.current = null }
     else setSid(request.substation_id)
   }, [request])
 
@@ -301,7 +308,12 @@ export default function GisMap({ request, active }) {
     const f = (e) => {
       setReloadN((n) => n + 1)
       const mp = e.detail?.map
-      if (mp?.after && mp?.before) setCmp({ ...mp, proposed: false })
+      if (mp?.asset_id) {
+        setCmp(mp.after ? { ...mp, proposed: false } : null)
+        if (selRing.current) { map.current.removeLayer(selRing.current); selRing.current = null }
+        groups.current.hl.clearLayers()
+        setNote(null)
+      }
       setAna((a) => (a ? { ...a, stale: true } : a))
     }
     window.addEventListener('msedcl:data-changed', f)
@@ -418,7 +430,9 @@ export default function GisMap({ request, active }) {
     if (!f || !data) return
     if (f.asset_id && idx.current.asset[f.asset_id]) {
       const it = idx.current.asset[f.asset_id]
-      return select(it.key, it.info, it.ll, it.layer, 18)
+      select(it.key, it.info, it.ll, it.layer, 18)
+      if (f.move) setDragging(true)
+      return
     }
     if (f.asset_id) setSelAsset(f.asset_id)
     if (f.dtc_id) {
@@ -503,13 +517,25 @@ export default function GisMap({ request, active }) {
     if (dragMk.current) { m.removeLayer(dragMk.current); dragMk.current = null }
     if (!dragging || !selAsset) return
     const it = idx.current.asset[selAsset]
-    const start = it?.ll || (cmp?.after) || m.getCenter()
+    const start = it?.ll || m.getCenter()
+    m.stop()
+    m.setView(start, Math.max(18, m.getZoom()), { animate: false })
+    const guide = L.polyline([], { renderer: groups.current.rHl, color: '#fde047', weight: 3, dashArray: '5 5', interactive: false }).addTo(m)
     const mk = L.marker(start, { draggable: true, icon: dragIcon, zIndexOffset: 3000, autoPan: true }).addTo(m)
-      .bindTooltip('drag me to the correct position', { direction: 'top', offset: [0, -12] })
-    mk.on('drag', (e) => setCursor([e.latlng.lat, e.latlng.lng]))
-    mk.on('dragend', () => { const p = mk.getLatLng(); setDragLL([p.lat, p.lng]) })
+      .bindTooltip('Drag to preview a move', { permanent: true, direction: 'top', offset: [0, -14] })
+    mk.on('drag', () => {
+      const p = mk.getLatLng()
+      setCursor([p.lat, p.lng])
+      guide.setLatLngs([start, p])
+      mk.setTooltipContent(it ? m.distance(start, p).toFixed(1) + ' m' : 'Release to preview')
+    })
+    mk.on('dragend', () => {
+      const p = mk.getLatLng()
+      setDragging(false)
+      setDragLL([p.lat, p.lng])
+    })
     dragMk.current = mk
-    return () => { if (dragMk.current) { m.removeLayer(dragMk.current); dragMk.current = null } }
+    return () => { guide.remove(); if (dragMk.current) { m.removeLayer(dragMk.current); dragMk.current = null } }
   }, [dragging, selAsset])
 
   // before / after comparison of a (proposed or saved) move
@@ -671,9 +697,9 @@ export default function GisMap({ request, active }) {
         )}
       </aside>
 
-      <div className="gis-map">
+      <div className={dragging ? "gis-map moving" : "gis-map"}>
         <div ref={el} className={`leaflet-host ${base === 'blank' || !base ? 'blank' : 'dark'}`} />
-        <div className="gis-layers">
+        <div className="gis-layers" hidden={dragging}>
           <div className="gl-h">Layers & legend</div>
           {LAYERS.map(([k, lab, shape, col]) => (
             <label key={k} className="gl"><input type="checkbox" checked={on[k]} onChange={() => setOn({ ...on, [k]: !on[k] })} />
@@ -699,6 +725,9 @@ export default function GisMap({ request, active }) {
           {ana && <label className="gl"><input type="checkbox" checked={focusDim} onChange={() => setFocusDim(!focusDim)} />Fade the rest of the network</label>}
           {ana && <>
             <div className="gl-note">{ana.kind === 'all' ? 'whole network' : `${ana.kind} #${ana.id}`}: {summaryOf(ana.type, ana.data)}{poleKind ? ` · only ${poleKind} poles highlighted` : ''}{hiddenFeeders ? ` · markers shown only for checked feeders (${hiddenFeeders.count} unchecked)` : ''}{ana.stale ? ' · data changed — re-run' : ''}</div>
+            {ana.type === 'trees' && <TreeFence key={ana.kind + ana.id} map={map.current}
+              survey={ana.data.survey_flagged_poles} markers={ana.layers.find(l => l.key === 'tree_db').items}
+              onPick={setSelAsset} />}
             {ana.layers.map((l) => (
               <label key={l.key} className={`gl ${l.count ? '' : 'dis'}`}><input type="checkbox" checked={!!anaOn[l.key]} onChange={() => toggleAna(l.key)} />
                 <Swatch shape={l.shape} color={l.color} />{l.label}<small title={l.basis}>{fmt(l.count)} · {l.basis === 'gis' ? 'GIS' : l.basis.startsWith('database') ? 'DB' : l.basis}</small></label>))}
@@ -710,8 +739,8 @@ export default function GisMap({ request, active }) {
         </div>
         {selAsset && (
           <div className="gis-sel wide">
-            <AssetPanel assetId={selAsset} dragging={dragging} dragLL={dragLL} feeders={data?.feeders}
-              onDrag={(v) => { setDragging(v); if (!v) setDragLL(null) }}
+            <AssetPanel key={selAsset} assetId={selAsset} dragging={dragging} dragLL={dragLL} feeders={data?.feeders}
+              onDrag={(v) => { setDragging(v); setDragLL(null); if (v) setCmp(null) }}
               onPropose={(mp) => setCmp(mp ? { ...mp, proposed: true } : null)}
               onHighlight={highlight} onTrace={showTrace} onMeasure={startMeasure}
               onFocus={(id) => { const it = idx.current.asset[id]; if (it) select(it.key, it.info, it.ll, it.layer, 18); else setSelAsset(id) }}

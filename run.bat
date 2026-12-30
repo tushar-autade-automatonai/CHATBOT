@@ -1,4 +1,5 @@
 @echo off
+REM NOTE: this starts the OLD chat-only page. The current app is started with ./run.sh (Linux) at http://127.0.0.1:8000
 REM MSEDCL Chatbot Startup Script for Windows
 
 echo.

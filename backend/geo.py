@@ -1,6 +1,6 @@
 """Geographic view of the network: real coordinates from `assets`, real lines from `asset_connections`.
 
-Nothing here joins assets by proximity. A pole without a live connection record is flagged `orphan`
+Nothing here joins assets by proximity. A pole without a connection record is flagged `orphan`
 (connection *unknown*), and an endpoint without coordinates is counted but never drawn at an invented position.
 """
 from . import db, network as net
@@ -73,7 +73,7 @@ def map_data(substation_id: int | None = None, feeder_id: int | None = None, dtc
         SELECT a.id AS asset_id, a.nin, p.painted_pole_number AS pole_no, {net.KIND} AS kind, p.pole_type, p.pole_condition,
                p.voltage_level, a.latitude AS lat, a.longitude AS lon, s.dtc_id,
                COALESCE(CASE WHEN m.is_delete = 0 THEN m.feeder_id END, s.feeder_id) AS feeder_id,
-               EXISTS (SELECT 1 FROM asset_connections c WHERE {net.ACTIVE_CONN} AND (c.from_asset_id = a.id OR c.to_asset_id = a.id)) AS connected
+               {net.POLE_CONNECTED} AS connected
         FROM sites s JOIN pole_asset p ON p.site_id = s.id AND {_LIVE_POLE} JOIN assets a ON a.id = p.asset_id
         LEFT JOIN distribution_transformer_master m ON m.id = s.dtc_id
         WHERE {where} AND s."isDelete" IS NOT TRUE AND {_HAS_XY}
@@ -174,7 +174,7 @@ def map_data(substation_id: int | None = None, feeder_id: int | None = None, dtc
             "orphan_poles": sum(1 for p in poles if not p["connected"]), "truncated": truncated,
             "by_kind": {k: sum(1 for p in poles if p["kind"] == k) for k in ("HT", "LT", "HT+LT", "UNSPECIFIED")},
         },
-        "notes": ["Lines are drawn only from live asset_connections records; assets with no record are shown as 'connection unknown'.",
+        "notes": ["Lines are drawn only from non-deleted asset_connections records; assets with no record are shown as 'connection unknown'.",
                   "Underground = asset_connections.connection_type 'Underground' or 'Underground Service Cable' (cable details from the cable table when linked).",
                   "Feeders have no coordinates in the database and are shown as groups, not on the map."],
     }

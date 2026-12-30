@@ -12,6 +12,8 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .dq import api as dq_api
+from .agents import api as agents_api
 from . import api_edit, assistant, auth, config, db, geo, hierarchy, local_llm, network as net, reports, tiles, writedb
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -58,6 +60,8 @@ def chat(body: ChatIn, user: dict = Depends(auth.current_user)):
 
 
 app.include_router(api_edit.router)
+app.include_router(dq_api.router)
+app.include_router(agents_api.router)
 
 
 def _filters(region, zone, circle, division, sub_division, bu, substation, feeder):

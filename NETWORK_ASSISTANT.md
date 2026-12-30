@@ -6,6 +6,52 @@ Questions and analysis use a read-only database role. Changes to network data (m
 
 > The page at `index.html` in the project root and `app.py` belong to the **old** Flask app on port 5000. The current app runs at **http://127.0.0.1:8000**, started with `./startup.sh`.
 
+## Chat specialists and answer sources
+
+Open **More examples** in Chat or ask **Electrical concepts**. Expand the source beneath a reply to see the specialist, method and supporting details. For database replies, **SQL & tables used** shows up to six recent distinct statements. Some statements look up names or context. A query trace alone does not prove that a model interpreted the question correctly.
+
+| Try asking | How the assistant answers |
+|---|---|
+| What is the difference between kW and kVA? | Retrieves a definition from the local English and Marathi notes. |
+| फीडर म्हणजे काय? | Retrieves the Marathi feeder explanation. |
+| Calculate 100 kVA at PF 0.8 | Computes 80 kW from the supplied values and shows the formula. |
+| Calculate 5 kW for 3 hours | Computes 15 kWh assuming a constant load. |
+| Show pole condition breakdown | Groups live pole records by condition and includes blank values. |
+| Count HT poles taller than 9 m | Counts HT-only records with a recorded height above the threshold. |
+| List substations with more than 5 feeders | Groups active feeders by substation and filters by count. |
+
+The reference and calculator work without PostgreSQL. Local Ollama can select up to two related electrical topics for a paraphrase. The service only accepts existing topic names and displays the stored notes. If the model is unavailable, the reference tool can match terms directly. The calculator handles positive kW, kVA, power factor and hours. Examples and calculations describe the supplied assumptions and cannot establish actual equipment loading or energized state.
+
+The three reports above use fixed, parameterized SQL. Other network questions continue through the existing command, rule and configured model paths. When a requested filter cannot be verified, narrow the scope or specify the field and threshold. Inspect the SQL before relying on an AI-generated report. Editing still requires the existing permissions and confirmation.
+
+The power factor definition follows the [DOE Electrical Science handbook, volume 3](https://www.energy.gov/sites/default/files/2026-04/DOE-HDBK-1011-92_VOL3.pdf#page=70). The specialist routing design follows the [routing workflow described by Anthropic](https://www.anthropic.com/research/building-effective-agents). Neither site is needed at runtime.
+
+### Pole condition reports
+
+Ask **Show bent poles from Panalalnagar substation** or **Count rusted poles in this substation**. The assistant resolves the station, feeder or DTC separately and matches the stored pole condition using a fixed query. Both “bend” and “bent” select the survey value `Bend`. The separate lean and corrosion observation flags are outside this filter. The result shows the selected condition and scope, the total number of matches and whether the table is capped. CSV and Excel contain only the returned rows.
+
+### Substation questions
+
+Ask **What is a substation?**, **Explain substation equipment**, **What is a 33/11 kV substation?** or **उपकेंद्र म्हणजे काय?** for offline explanations. The definitions cover switching, voltage conversion, equipment, ratings and station types. See the [OSHA illustrated substation glossary](https://www.osha.gov/etools/electric-power/illustrated-glossary/sub-station) for additional background.
+
+Ask **Which substations have detailed information?** to check which records include primary voltage, breaker type and district together. This checks field availability only. It does not certify a complete survey. Profiles flag missing fields and distinguish missing links from equipment counts.
+
+For a specific station, use **Show Pannalalnagar substation details** or **Capacity of substation 044211**. The profile reads the non-deleted station record, shows populated fields and counts linked feeders, DTCs and poles. Ask **What is its capacity?**, **When was this substation commissioned?** or **Show feeders in this substation** next. Supply a code if several stations share a name.
+
+Station fields include voltage, capacity, power transformer ratings, bays, protection, district, administrative offices and inspection dates. A field-specific answer marks missing data as **Not recorded**. Incoming and outgoing feeder counts on a station record can differ from the number of linked feeder records. A power transformer at a substation and a downstream distribution transformer are counted separately. Station records cannot establish live demand or whether a circuit is energized.
+
+## Data quality validation
+
+The **Data Quality** tab and the chat check the database against the Excel data model. Everything is read-only.
+
+- **Data model**: `DATA_MODEL_XLSX`, else `data/data_model.xlsx` (the upload button writes it), else the newest `*data model*.xlsx` in the project folder.
+- **Mapping**: sheets and attributes are matched to tables and columns by name. Correct any match in `backend/dq/mapping.json`.
+- **Rules**: mandatory `*` cells; closed value lists that most stored values already fit; dates and counts; database foreign keys against deleted records; duplicate identifiers; hierarchy and coordinate checks. Cells holding a single example are not treated as rules, and such columns show **Requires clarification**.
+- **Confirmed or review**: statistical outliers, spelling variants and the NIN pattern are listed for review and never lower the quality score.
+- **Quality score**: the share of confirmed checks that passed. Empty optional fields do not count.
+- **Chat**: "Find duplicate NIN values", "Validate all columns of pole_asset", "Find DTCs mapped to the wrong substation", then "Why is record 123 incorrect?".
+- **Not included**: applying corrections. Pole and DTC edits still go through the preview, confirm and undo flow.
+
 ## Run it
 
 ```bash
@@ -14,7 +60,7 @@ tools/apply_migrations.sh         # first time only: audit schema + editor role 
 venv/bin/python -m tools.users add <name> --role admin     # first time only: prints a generated password
 ./startup.sh                      # http://127.0.0.1:8000  (builds the UI if needed, preloads the local model)
 ./startup.sh --dev                # backend auto-reload + Vite dev server on http://127.0.0.1:5173
-venv/bin/python -m pytest -q tests   # 110 tests (see "Tests" below)
+venv/bin/python -m pytest -q tests   # see "Tests" below
 ```
 
 `startup.sh` checks PostgreSQL and starts Ollama if it is installed but not running. It rebuilds `frontend/dist` whenever a source file is newer than the build, then serves the backend and UI together on port 8000.
@@ -136,6 +182,12 @@ Questions are answered in this order:
 Every answer shows the SQL and tables it used. Follow-ups ("and how many HT poles does it have?") reuse the last substation, feeder or DTC. A message with nothing about the network ("what is the weather") is not answered with the previous entity. User and credential tables are never read: the nl2sql engine no longer maps "users", and its SQL passes through `sqlguard` too.
 
 The 7B models do not fit in this machine's free RAM (8 GB total), so the default is `qwen2.5:3b`. Set `OLLAMA_MODEL` to use another model.
+
+## Moving a pole
+
+Select a pole on the GIS map and choose **Move pole** in Overview. Drag the yellow marker to see the distance in metres. Release it to preview the coordinates and affected records. Choose **Cancel** to discard the proposal or **Confirm & save** to apply it as an Editor or Administrator. The **Undo** button beside the change ID reverses that specific transaction. **Redo** reapplies it. Older edits are available in **History** and **Changes & Undo**.
+
+Chat also accepts **Move pole asset 68 on map** or **Shift pole asset 68 by 5 metres east**. Replace 68 with the intended asset ID. The distance command uses the pole's recorded position and a compass direction, including diagonal directions such as northwest. It creates a preview for review. For a typed confirmation, reply **yes** or **no** to the latest proposal.
 
 ## Audited editing, undo and redo
 
@@ -298,3 +350,25 @@ Without the copy, the read-only tests run against `msedcl_poles_v1` and the writ
 | `tools/import_gis_layer.py` | Trees / buildings / roads / boundaries into `gis_ext` |
 | `tools/recommended_indexes.sql` | Admin-only indexes and REVOKE statements |
 | `.env.example` | Configuration template |
+
+## Agents
+
+`backend/agents/` adds an orchestrator that plans multi-step requests and runs specialised agents over the existing
+services (`network`, `graph`, `gis_analysis`, `dq`, `edits`). Other questions keep their earlier handlers.
+
+| Agent | Does |
+|---|---|
+| Database | counts, DTCs by pole count, data-quality findings, change history |
+| GIS | coordinate checks, long spans, vegetation, map view |
+| Electrical | connectivity, disconnected poles, HT gaps, recorded loading |
+| Troubleshooting | explains one pole, possible wrong feeder assignments |
+| Report | XLSX, CSV and PDF files in `data/reports/` |
+| Supervisor | cross-checks counts and states confidence |
+| Correction | the existing preview, confirm, undo and redo commands |
+
+- Routing is rule-based. With Ollama running, an "analyse" or "investigate" request may also ask the local model
+  which optional checks to add; it can only pick from a fixed list and never writes SQL for the agents.
+- Agents exchange `Result` objects (`schemas.py`); the chat response returns them in `agents`.
+- `POST /api/agents/chat` streams one event per step, then the answer. `GET /api/agents`, `/stats`, `/runs` feed the Agents tab.
+- Run history is kept in `data/agent_runs.jsonl`. Data changes are still audited in the `gis_audit` schema.
+- Report files are not removed automatically.

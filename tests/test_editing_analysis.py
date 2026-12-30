@@ -316,3 +316,39 @@ def test_feeder_named_inside_substation_is_the_scope_and_no_outgoing_is_answered
             WHERE c.from_asset_id = a.id AND c."isDelete" IS NOT TRUE)""", {"f": fid})
     assert sorted(x[0] for x in r["table"]["rows"]) == sorted(e["id"] for e in expected)
     assert r["map"]["analysis"]["show"] == "no_outgoing" and r["map"]["analysis"]["pole_kind"] == "HT"
+
+
+def test_ordinary_words_are_not_taken_as_asset_names():
+    """'more than 5 feeders' must not pick DTC MORE; 'poles that have no NIN' must not reuse an earlier scope."""
+    from backend import assistant
+    assert assistant.find_scope("show substations which have more than 5 feeders", {"feeder": {"id": 2, "name": "X"}})[1] == []
+    assert not assistant.FOLLOW_UP.search("how many poles that have no nin")
+    assert assistant.FOLLOW_UP.search("how many poles in this feeder")
+    assert net.resolve("dtc", "poles of dtc more")[0]["name"].lower() == "more"
+
+
+def test_attribute_questions_are_filtered_not_totals():
+    """'poles with no NIN' / 'pole type is missing' return the attribute's own count, never the unfiltered pole total."""
+    from backend import assistant
+    r = assistant.answer("how many poles have no NIN")
+    assert "no NIN" in r["answer"] and "5,117" not in r["answer"]
+    r2 = assistant.answer("count poles where pole type is missing")
+    assert "pole type" in r2["answer"]
+    assert assistant._repair_having_alias("SELECT COUNT(f.id) AS n FROM f GROUP BY 1 HAVING n > 5", 'column "n" does not exist').endswith("HAVING COUNT(f.id) > 5")
+
+
+@needs_write
+def test_chat_relative_move_round_trip(users):
+    me = {"username": "pytest_editor", "role": "editor", "authenticated": True}
+    before = _state()
+    r = assistant.answer(f"Shift pole asset {POLE} by 5 metres east", None, me)
+    assert r["pending"]["map"]["distance_m"] == 5 and _state() == before
+    saved = assistant.answer("yes", r["session_id"], me)
+    txn = saved["saved_txn"]
+    try:
+        assert saved["resolved_preview"] == r["pending"]["pending_id"]
+        assert float(_state()["lon"]) > float(before["lon"])
+    finally:
+        undo = edits.undo(txn, me)
+    assert _state() == before
+    assert undo["map"]["after"] == [float(before["lat"]), float(before["lon"])]

@@ -8,9 +8,12 @@ Read-only tests also run against production when no copy exists; write tests are
 import os
 from pathlib import Path
 
+import pytest
+
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+os.environ["AUTH_DISABLED"] = "0"          # the permission tests need sign-in on, whatever .env says
 TEST_DB = os.getenv("TEST_DB_NAME", "msedcl_poles_test")
 
 
@@ -27,3 +30,11 @@ def _db_exists(name):
 if _db_exists(TEST_DB):
     os.environ["DB_NAME"] = TEST_DB
     os.environ["MSEDCL_WRITE_TESTS"] = "1"
+
+
+@pytest.fixture(autouse=True)
+def _no_agent_files_in_repo(tmp_path, monkeypatch):
+    """Keep test runs out of the run history and report folder."""
+    from backend.agents import memory, report_agent
+    monkeypatch.setattr(memory, "LOG", tmp_path / "agent_runs.jsonl")
+    monkeypatch.setattr(report_agent, "FOLDER", tmp_path)

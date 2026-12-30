@@ -44,3 +44,7 @@ vendor/
 
 # Row backups of bulk edits (may contain network data)
 data/backups/
+
+# Generated reports and agent run history (may contain network data)
+data/reports/
+data/agent_runs.jsonl

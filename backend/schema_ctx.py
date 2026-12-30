@@ -16,8 +16,8 @@ ELECTRICAL HIERARCHY (verified against this database's foreign keys and data):
   pole_asset.asset_id -> assets.id ; pole attributes (nin, painted_pole_number, pole_type, pole_condition, pole_height, voltage_level, pole_category) live in pole_asset.
   HT vs LT pole: pole_category = 'HT Pole' => HT, 'LT Pole' => LT, 'HT and LT Pole' => both. assets."isDelete" IS TRUE marks deleted assets: exclude them.
   Physical connectivity: asset_connections(from_asset_id, to_asset_id -> assets.id, connection_type, voltage_level, connection_status).
-  A connection is live only when "isDelete" IS NOT TRUE.
-  An ORPHAN pole = a pole with no live asset_connections row on either end.
+  Count a connection only when "isDelete" IS NOT TRUE.
+  An ORPHAN pole = a pole with no incoming or outgoing connections (exclude soft-deleted rows).
   Soft deletes: sites."isDelete" (boolean), feeders/sub_stations/distribution_transformer_master/circles/... is_delete (integer, 0 = live). Exclude deleted rows.
   DTC names are NOT unique (same dtc_name/dtc_code can exist under different feeders): identify DTCs by id.
   Transformer asset of a DTC: assets.nin = distribution_transformer_master.nin AND assets.asset_type_code = 'DISTRIBUTION_TRANSFORMER'.

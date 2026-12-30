@@ -249,3 +249,59 @@ def test_local_sql_sanity_checks():
     assert assistant._sql_problems("SELECT 1 FROM pole_asset p WHERE p.pole_category = 'LT Pole'", "average height", set())
     assert assistant._sql_problems("SELECT 1 FROM sites s WHERE COALESCE(s.dtc_id, s.feeder_id) = 2", "x", {2})
     assert "feeder_id" in assistant._filters_text("SELECT avg(h) FROM t s WHERE s.feeder_id = 2")
+
+
+def test_station_profile_and_followup_from_database(rules_only):
+    station = db.records("""SELECT code, capacity_mva, voltage_level, commissioning_date
+                            FROM sub_stations WHERE is_delete=0 AND id=1""")[0]
+    profile = assistant.answer("Show Pannalalnagar substation details")
+    assert station["code"] in profile["answer"] and "sub_stations" in profile["tables"]
+    sid = profile["session_id"]
+    capacity = assistant.answer("What is its capacity?", sid)
+    assert str(station["capacity_mva"]) in capacity["answer"]
+    assert "MVA MVA" not in capacity["answer"]
+    voltage = assistant.answer(f"What is the voltage level of substation {station['code']}?")
+    assert station["voltage_level"] in voltage["answer"]
+    commissioned = assistant.answer("When was this substation commissioned?", sid)
+    assert station["commissioning_date"] in commissioned["answer"]
+    assert "feeders" in assistant.answer("Show feeders in this substation", sid)["answer"].lower()
+
+
+def test_bend_poles_match_database(rules_only):
+    r = assistant.answer("SHOW ME BEND POLES FROM PANALALNAGAR SUBSTATION")
+    expected = db.records("""SELECT p.nin FROM pole_asset p JOIN sites s ON s.id=p.site_id
+        JOIN assets a ON a.id=p.asset_id WHERE s.substation_id=1 AND s."isDelete" IS NOT TRUE
+        AND a."isDelete" IS NOT TRUE AND lower(trim(p.pole_condition))='bend' ORDER BY p.nin,p.id""")
+    assert expected and [x["nin"] for x in expected] == [row[0] for row in r["table"]["rows"]]
+    assert all(row[2] == "Bend" for row in r["table"]["rows"])
+    assert r["context"]["substation"]["id"] == 1
+    assert assistant.answer("Count bent poles in this substation", r["session_id"])["answer"].startswith(f"**{len(expected)} ")
+
+
+def test_orphan_report_requires_zero_incoming_and_zero_outgoing():
+    expected = db.records("""
+        SELECT p.nin FROM pole_asset p
+        JOIN sites s ON s.id = p.site_id
+        JOIN assets a ON a.id = p.asset_id
+        WHERE s.substation_id = :sid AND s."isDelete" IS NOT TRUE AND a."isDelete" IS NOT TRUE
+          AND NOT EXISTS (SELECT 1 FROM asset_connections
+                          WHERE to_asset_id = p.asset_id AND "isDelete" IS NOT TRUE)
+          AND NOT EXISTS (SELECT 1 FROM asset_connections
+                          WHERE from_asset_id = p.asset_id AND "isDelete" IS NOT TRUE)
+        ORDER BY p.nin""", {"sid": SUB_PANNALAL})
+    report = net.substation_issues(SUB_PANNALAL, limit=len(expected) + 1)["orphan_poles"]
+    orphan_nins = [p["nin"] for p in expected]
+    assert report["count"] == len(orphan_nins)
+    assert [p["nin"] for p in report["examples"]] == orphan_nins
+    assert reports.dashboard({"substation": SUB_PANNALAL})["poles_disconnected"] == len(orphan_nins)
+    assert geo.map_data(substation_id=SUB_PANNALAL)["stats"]["orphan_poles"] == len(orphan_nins)
+
+
+def test_orphan_wording_in_connection_check(rules_only):
+    out = {}
+    answer = assistant.rule_answer("Identify orphan poles in Pannalalnagar substation", "en", {"ctx": {}}, out)
+    label = "Orphan poles (no incoming or outgoing connections)"
+    assert label in answer
+    report = net.substation_issues(SUB_PANNALAL)["orphan_poles"]
+    assert f"{label}:** {report['count']:,}" in answer
+    assert [r[1] for r in out["table"]["rows"] if r[0] == label] == [p["nin"] for p in report["examples"][:25]]
